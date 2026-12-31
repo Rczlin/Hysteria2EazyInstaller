@@ -25,7 +25,10 @@ use std::{
 };
 
 static WEB: Dir = include_dir!("$CARGO_MANIFEST_DIR/../web/dist");
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+const VERSION: &str = match option_env!("HY2_BUILD") {
+    Some(revision) => revision,
+    None => "本地构建",
+};
 const CERT: &str = "/etc/hy2-panel/panel.crt";
 const KEY: &str = "/etc/hy2-panel/panel.key";
 

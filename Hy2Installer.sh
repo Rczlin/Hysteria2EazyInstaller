@@ -6,7 +6,6 @@
 
 export LANG=C.UTF-8
 
-SCRIPT_VERSION="3.0.0"
 
 HY_DIR="${HY_DIR:-/etc/hysteria}"
 HY_CONF="$HY_DIR/config.yaml"
@@ -26,7 +25,7 @@ PANEL_DATA=/var/lib/hy2-panel
 PANEL_BIN=/usr/local/bin/hy2-panel
 PANEL_UNIT=/etc/systemd/system/hy2-panel.service
 HELPER_UNIT=/etc/systemd/system/hy2-helper.service
-PANEL_RELEASE=https://github.com/Rczlin/Hysteria2EazyInstaller/releases/latest/download
+PANEL_RELEASE=https://raw.githubusercontent.com/Rczlin/Hysteria2EazyInstaller/refs/heads/dist
 PANEL_HOOK=/etc/letsencrypt/renewal-hooks/deploy/hy2-panel
 
 MIN_HOP_INTERVAL=5
@@ -1433,7 +1432,7 @@ diagnose(){
     local v active enabled nrestarts listen_line occupants rules nft_ruleset logs pub4 pub6 ntp rmem code virt
     DIAG_OK=0; DIAG_WARN=0; DIAG_FAIL=0; DIAG_HINTS=(); DIAG_SELFTEST_OK=0
 
-    echo -e "${GREEN}Hysteria 2 一键排查${PLAIN}   脚本版本 $SCRIPT_VERSION   $(date '+%F %T %Z')"
+    echo -e "${GREEN}Hysteria 2 一键排查${PLAIN}   $(date '+%F %T %Z')"
 
     # ---- 系统 ----
     d_title "系统环境"
@@ -1694,7 +1693,7 @@ status_line(){
 menu(){
     clear
     echo "#############################################################"
-    echo -e "#           ${GREEN}Hysteria 2 一键安装脚本（Debian）${PLAIN} v$SCRIPT_VERSION          #"
+    echo -e "#           ${GREEN}Hysteria 2 一键安装脚本（Debian amd64）${PLAIN}          #"
     echo "#############################################################"
     status_line
     echo ""

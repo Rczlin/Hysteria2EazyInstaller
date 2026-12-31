@@ -8,11 +8,11 @@
 
 ## 安装与加装
 
-以 root 在 Debian amd64 上运行。推荐下载 [最新正式版](https://github.com/Rczlin/Hysteria2EazyInstaller/releases/latest) 的预编译包，内含同版本安装脚本和已经嵌入 WebUI 的服务端。新装 HY2 时，在菜单选择安装，完成后按提示加装面板。
+以 root 在 Debian amd64 上运行。推荐使用 [最新构建](https://github.com/Rczlin/Hysteria2EazyInstaller/tree/dist)，安装包内含配套脚本和已经嵌入 WebUI 的服务端。新装 HY2 时，在菜单选择安装，完成后按提示加装面板。
 
 ```bash
 mkdir -p /root/hy2-install && cd /root/hy2-install || exit 1
-base=https://github.com/Rczlin/Hysteria2EazyInstaller/releases/latest/download
+base=https://raw.githubusercontent.com/Rczlin/Hysteria2EazyInstaller/refs/heads/dist
 file=hy2-debian-amd64.tar.gz
 curl -fSLO "$base/$file" && curl -fSLO "$base/$file.sha256" &&
   sha256sum -c "$file.sha256" && tar -xzf "$file" && bash install.sh
@@ -23,12 +23,12 @@ curl -fSLO "$base/$file" && curl -fSLO "$base/$file.sha256" &&
 也可仅下载脚本，安装面板时再自动下载并校验二进制。仅有 IPv4 或 IPv6 出口时，可给 `curl` 添加 `-4` 或 `-6`：
 
 ```bash
-curl -fSL https://github.com/Rczlin/Hysteria2EazyInstaller/releases/latest/download/Hy2Installer.sh -o Hy2Installer.sh && bash Hy2Installer.sh
+curl -fSL https://raw.githubusercontent.com/Rczlin/Hysteria2EazyInstaller/refs/heads/dist/Hy2Installer.sh -o Hy2Installer.sh && bash Hy2Installer.sh
 ```
 
 ### 面板访问
 
-安装脚本从 GitHub Releases 下载 `hy2-panel-linux-amd64` 并核对 `.sha256`。未发布版本请按下方源码构建步骤使用本地文件。
+安装脚本从 `dist` 下载 `hy2-panel-linux-amd64` 并核对 `.sha256`。如果刚发布时缓存尚未同步导致校验失败，请稍后重试，不要跳过校验。
 
 | 模式 | 访问方式 |
 | --- | --- |
@@ -82,9 +82,9 @@ openssl x509 -in /etc/hysteria/cert.crt -noout -fingerprint -sha256
 
 ## GitHub Actions 自动构建
 
-推送 `main`、提交 PR 或在 [Actions](https://github.com/Rczlin/Hysteria2EazyInstaller/actions/workflows/panel.yml) 选择 **Run workflow** 都会测试并构建 WebUI 和 Rust 服务。在成功运行的 **Artifacts** 中下载 `hy2-debian-amd64`，解压外层 ZIP 后使用其中的 `hy2-debian-amd64.tar.gz` 和校验文件。这个流程不会替换正式版。
+每次推送 `main` 或在 [Actions](https://github.com/Rczlin/Hysteria2EazyInstaller/actions/workflows/panel.yml) 对 `main` 选择 **Run workflow**，测试通过后自动更新 `dist` 分支的下载文件。它只保留最新快照，请勿在上面开发。PR 只测试和生成构建产物。构建失败不会替换现有下载。
 
-维护者推送 `v*` 版本标签时，工作流还会将安装包、独立脚本、面板程序和各自的 SHA-256 文件发布到 GitHub Releases。普通用户直接从 Releases 下载即可。
+面板显示源码提交号的前 12 位，可与 [SOURCE_COMMIT](https://raw.githubusercontent.com/Rczlin/Hysteria2EazyInstaller/refs/heads/dist/SOURCE_COMMIT) 对照。在面板中选择更新或执行 `hy2 panel update` 即可安装最新构建。自动发布不会主动重启你的服务器或替换正在运行的面板。
 
 ## 从源码构建
 
