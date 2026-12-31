@@ -8,17 +8,22 @@
 
 ## 安装与加装
 
-在服务器上以 root 运行。已有本脚本安装的节点，使用新版脚本的面板安装入口即可，不要重新安装 HY2。启用本机流量接口需要短暂重启 HY2。
+以 root 在 Debian amd64 上运行。推荐下载 [最新正式版](https://github.com/Rczlin/Hysteria2EazyInstaller/releases/latest) 的预编译包，内含同版本安装脚本和已经嵌入 WebUI 的服务端。新装 HY2 时，在菜单选择安装，完成后按提示加装面板。
+
+```bash
+mkdir -p /root/hy2-install && cd /root/hy2-install || exit 1
+base=https://github.com/Rczlin/Hysteria2EazyInstaller/releases/latest/download
+file=hy2-debian-amd64.tar.gz
+curl -fSLO "$base/$file" && curl -fSLO "$base/$file.sha256" &&
+  sha256sum -c "$file.sha256" && tar -xzf "$file" && bash install.sh
 ```
-curl -fSL https://raw.githubusercontent.com/Rczlin/Hysteria2EazyInstaller/refs/heads/main/Hy2Installer.sh -o Hy2Installer.sh && bash Hy2Installer.sh
-```
-IPv4
-```
-curl --ipv4 -fSL https://raw.githubusercontent.com/Rczlin/Hysteria2EazyInstaller/refs/heads/main/Hy2Installer.sh -o Hy2Installer.sh && bash Hy2Installer.sh
-```
-IPv6
-```
-curl --ipv6 -fSL https://raw.githubusercontent.com/Rczlin/Hysteria2EazyInstaller/refs/heads/main/Hy2Installer.sh -o Hy2Installer.sh && bash Hy2Installer.sh
+
+**已有本脚本安装的节点**：把最后一行的 `bash install.sh` 换成 `bash install.sh panel install`，保留原有配置与节点证书。启用本机流量接口需要短暂重启 HY2。面板二进制来自压缩包；安装系统依赖、下载 HY2 核心和申请域名证书仍需联网。
+
+也可仅下载脚本，安装面板时再自动下载并校验二进制。仅有 IPv4 或 IPv6 出口时，可给 `curl` 添加 `-4` 或 `-6`：
+
+```bash
+curl -fSL https://github.com/Rczlin/Hysteria2EazyInstaller/releases/latest/download/Hy2Installer.sh -o Hy2Installer.sh && bash Hy2Installer.sh
 ```
 
 ### 面板访问
@@ -75,6 +80,12 @@ openssl x509 -in /etc/hysteria/cert.crt -noout -fingerprint -sha256
 - `/etc/hy2-panel/` 面板监听设置、统计密钥与 HTTPS 证书
 - `/var/lib/hy2-panel/` 管理密码哈希和流量数据库
 
+## GitHub Actions 自动构建
+
+推送 `main`、提交 PR 或在 [Actions](https://github.com/Rczlin/Hysteria2EazyInstaller/actions/workflows/panel.yml) 选择 **Run workflow** 都会测试并构建 WebUI 和 Rust 服务。在成功运行的 **Artifacts** 中下载 `hy2-debian-amd64`，解压外层 ZIP 后使用其中的 `hy2-debian-amd64.tar.gz` 和校验文件。这个流程不会替换正式版。
+
+维护者推送 `v*` 版本标签时，工作流还会将安装包、独立脚本、面板程序和各自的 SHA-256 文件发布到 GitHub Releases。普通用户直接从 Releases 下载即可。
+
 ## 从源码构建
 
 在 Linux amd64 构建机上安装 Node.js 24、Rust stable（rustup）、`build-essential` 和 `musl-tools`。从仓库根目录执行：
@@ -83,14 +94,15 @@ openssl x509 -in /etc/hysteria/cert.crt -noout -fingerprint -sha256
 npm ci --prefix web
 npm run build --prefix web
 rustup target add x86_64-unknown-linux-musl
-cargo test --locked --manifest-path panel/Cargo.toml --target x86_64-unknown-linux-musl
+cargo test --release --locked --manifest-path panel/Cargo.toml --target x86_64-unknown-linux-musl
 cargo build --locked --manifest-path panel/Cargo.toml --release --target x86_64-unknown-linux-musl
+bash scripts/package.sh
 ```
 
-将 `panel/target/x86_64-unknown-linux-musl/release/hy2-panel` 和同版本的 `Hy2Installer.sh` 放到目标服务器的同一目录。已有 HY2 节点时执行：
+将 `release/hy2-debian-amd64.tar.gz` 和校验文件复制到服务器，校验、解压后按上面的方式安装。如果只复制 `hy2-panel-linux-amd64` 和同版本的 `Hy2Installer.sh`，已有 HY2 节点时执行：
 
 ```sh
-HY2_PANEL_BIN="$PWD/hy2-panel" bash Hy2Installer.sh panel install
+HY2_PANEL_BIN="$PWD/hy2-panel-linux-amd64" bash Hy2Installer.sh panel install
 ```
 
-只使用自己构建或已独立核验的本地程序。仓库的 GitHub Actions 在推送 `v*` 标签时生成包含脚本、面板与校验文件的 Release。
+只使用自己构建或已独立核验的本地程序。
