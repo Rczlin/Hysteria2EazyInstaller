@@ -1,5 +1,7 @@
 mod auth;
+mod devices;
 mod helper;
+mod sources;
 #[cfg(test)]
 mod tests;
 mod traffic;
@@ -109,6 +111,9 @@ async fn read_api(
     Ok(Json(match op.as_str() {
         "session" => json!({"version":VERSION,"secure":p.host.is_some(),"panelPin":p.pin}),
         "traffic" => p.traffic.snapshot(),
+        "devices" => devices::list(&p.traffic).await?,
+        "sources" => sources::snapshot().await?,
+        "share" if devices::managed() => devices::share(json!({"id":"user"})).await?,
         "config" | "status" | "share" | "logs" => helper::request(&op, Value::Null).await?,
         _ => return Err(invalid("未知操作")),
     }))
@@ -144,6 +149,9 @@ async fn write_api(
         return Err(denied());
     }
     match op.as_str() {
+        "source" => Ok(Json(sources::mark(data).await?).into_response()),
+        "device" => Ok(Json(devices::edit(&p.traffic, data).await?).into_response()),
+        "device-share" => Ok(Json(devices::share(data).await?).into_response()),
         "logout" => {
             p.auth.logout(token);
             Ok(cookie("", secure))
@@ -236,6 +244,12 @@ async fn serve() -> Result<()> {
 async fn main() -> Result<()> {
     match env::args().nth(1).as_deref() {
         Some("version") => println!("{VERSION}"),
+        Some("authenticate") => devices::serve().await?,
+        Some("check-auth") => devices::check().await?,
+        Some("init-devices") => devices::init()?,
+        Some("export-default") => devices::export(false)?,
+        Some("export-test") => devices::export(true)?,
+        Some("installer") => print!("{}", include_str!("../../Hy2Installer.sh")),
         Some("password") => {
             let mut line = String::new();
             io::stdin().read_line(&mut line)?;

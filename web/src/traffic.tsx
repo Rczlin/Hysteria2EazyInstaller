@@ -1,78 +1,53 @@
 import { useState, type KeyboardEvent, type PointerEvent } from 'react'
-import { ArrowDownLeft, ArrowUpRight, ChevronRight, RadioTower, RefreshCw, UsersRound } from 'lucide-react'
+import {
+  Activity, ArrowDownToLine, ArrowUpFromLine, CalendarDays, ChartColumn, ChartPie, ChevronRight, Database, MonitorSmartphone,
+  RadioTower, RefreshCw, RotateCcw,
+} from 'lucide-react'
 import { useQuery, type Point, type Traffic } from '@/lib/api'
+import { format, quantity, rateScale, recentSamples, recentUsage, splitSamples, summarizeDays } from '@/lib/traffic'
 import { Loading } from '@/components/shared'
 import { Button } from '@/components/ui/button'
 
-const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB']
-function unitIndex(bytes: number) {
-  let index = 0
-  while (index < units.length - 1 && bytes >= 1024 ** (index + 1)) index++
-  return index
-}
-
-function quantity(bytes: number, rate = false) {
-  const index = unitIndex(bytes)
-  const value = bytes / 1024 ** index
-  const digits = value >= 100 ? 0 : value >= 10 ? 1 : 2
-  return [String(Number(value.toFixed(digits))), units[index] + (rate ? '/s' : '')] as const
-}
-
-function format(bytes: number, rate = false) {
-  return quantity(bytes, rate).join(' ')
-}
-
-// Pick one unit for the whole axis and round the interval up in that unit.
-function rateScale(peak: number) {
-  const index = unitIndex(peak)
-  const factor = 1024 ** index
-  const interval = Math.max(1, peak / 4) / factor
-  const power = 10 ** Math.floor(Math.log10(interval))
-  const step = ([1, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10].find(n => n * power >= interval) ?? 10) * power
-  return {
-    max: 4 * step * factor,
-    labels: [4, 3, 2, 1, 0].map(i => i ? Number((step * i).toFixed(2)) + ' ' + units[index] + '/s' : '0'),
-  }
-}
-
 const clock = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' })
 const directions = [
-  { key: 'down', label: '下载', icon: ArrowDownLeft },
-  { key: 'up', label: '上传', icon: ArrowUpRight },
+  { key: 'down', label: '下载', icon: ArrowDownToLine },
+  { key: 'up', label: '上传', icon: ArrowUpFromLine },
 ] as const
 
 type Cursor = { time: number; source: 'mouse' | 'touch' | 'keyboard' }
 
-function RateLine({ data, sample, source, reset }: {
-  data: Traffic; sample?: Point; source?: Cursor['source']; reset?: () => void
-}) {
-  return <div className="rate-line">
-    {directions.map(({ key, label, icon: Icon }) => {
-      const [value, unit] = data.available ? quantity((sample ?? data)[key], true) : ['—', '']
-      return <div key={key} className={`reading ${key}`}>
-        <span><Icon aria-hidden />{label}</span>
-        <strong>{value}</strong> <small>{unit}</small>
-      </div>
-    })}
-    <div className="sample-hint">
-      {sample ? <>
-        <strong>采样 {clock.format(sample.time * 1000)}</strong>
-        {source === 'touch' ? <button type="button" onClick={reset}>回到实时</button>
-          : <span>{source === 'keyboard' ? '按 Esc 回到实时' : '移出图表回到实时'}</span>}
-      </> : data.available ? <>
-        <span>每 3 秒刷新</span>
-        {data.live.length >= 2 && <>
-          <span className="pointer-tip">移动指针或用方向键查看</span>
-          <span className="touch-tip">点按或滑动查看采样</span>
-        </>}
-      </> : <span className="text-[var(--warning)]">采集已中断</span>}
-    </div>
-  </div>
+function Amount({ bytes, rate = false }: { bytes?: number; rate?: boolean }) {
+  if (bytes === undefined) return <>—</>
+  const [value, unit] = quantity(bytes, rate)
+  return <>{value} <small>{unit}</small></>
 }
 
-function Plot({ data }: { data: Traffic }) {
+function Readings({ data, unrecognized }: { data: Traffic; unrecognized?: number }) {
+  return <dl className="sheet rate-line" aria-label="当前流量与连接">
+    {directions.map(({ key, label, icon: Icon }) => <div key={key} className={`reading ${key}`}>
+      <dt><Icon aria-hidden />{label}速率</dt>
+      <dd><Amount bytes={data.available ? data[key] : undefined} rate /></dd>
+    </div>)}
+    <div className="reading connections">
+      <dt><MonitorSmartphone aria-hidden />在线连接</dt>
+      <dd>{data.available ? data.online : '—'}
+        <a href="#sources" className="source-link" data-review={!!unrecognized}
+          title={unrecognized ? '近 7 天有未标记的来源 IP，点击核对' : '查看近 7 天成功连接的来源 IP'}>
+          {unrecognized ? <><span className="sr-only">近 7 天来源 </span>{unrecognized} 待核对</> : '查看来源'}<ChevronRight />
+        </a>
+      </dd>
+    </div>
+    <div className="reading today">
+      <dt><ChartPie aria-hidden />今日流量</dt>
+      <dd><Amount bytes={data.available || data.days.length ? data.today : undefined} /></dd>
+    </div>
+  </dl>
+}
+
+type Direction = typeof directions[number]['key']
+
+function Plot({ points, hidden }: { points: Point[]; hidden?: Direction }) {
   const [cursor, setCursor] = useState<Cursor>()
-  const points = data.live
   const start = points[0].time
   const latest = points[points.length - 1]
   const duration = latest.time - start
@@ -80,14 +55,12 @@ function Plot({ data }: { data: Traffic }) {
   const index = points.findIndex(p => p.time === cursor?.time)
   const selected = points[index]
   const active = selected ?? latest
-  const scale = rateScale(points.reduce((max, p) => Math.max(max, p.down, p.up), 0))
+  const series = directions.filter(({ key }) => key !== hidden)
+  const peak = points.reduce((max, p) => Math.max(max, ...series.map(({ key }) => p[key])), 0)
+  const scale = rateScale(peak)
   const x = (point: Point) => 1000 * (point.time - start) / duration
   const y = (rate: number) => 200 * (1 - rate / scale.max)
-  const groups: Point[][] = []
-  points.forEach((point, i) => {
-    if (!i || point.time - points[i - 1].time > 9) groups.push([])
-    groups[groups.length - 1].push(point)
-  })
+  const groups = splitSamples(points)
 
   function reset() { setCursor(undefined) }
   function scrub(event: PointerEvent<HTMLDivElement>) {
@@ -116,9 +89,11 @@ function Plot({ data }: { data: Traffic }) {
     const next = Math.max(0, Math.min(points.length - 1, keys[event.key]))
     setCursor({ time: points[next].time, source: 'keyboard' })
   }
-  const detail = `${clock.format(active.time * 1000)}，下载 ${format(active.down, true)}，上传 ${format(active.up, true)}`
+  const detail = [clock.format(active.time * 1000), ...series.map(({ key, label }) => label + ' ' + format(active[key], true))].join('，')
   return <div onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) reset() }}>
-    <RateLine data={data} sample={selected} source={cursor?.source} reset={reset} />
+    {selected && cursor?.source === 'touch' && <button className="plot-reset" type="button" onClick={reset}>
+      <RotateCcw size={14} />回到实时
+    </button>}
     <p className="sr-only" id="plot-instructions">用方向键逐点查看，Home 跳到最早采样，End 跳到最新采样，Esc 回到实时。</p>
     <div className="plot">
       <div className="plot-scale" aria-hidden>
@@ -131,10 +106,10 @@ function Plot({ data }: { data: Traffic }) {
         <svg viewBox="0 0 1000 200" preserveAspectRatio="none" aria-hidden>
           {[0, 50, 100, 150, 200].map(tick => <line key={tick} x1="0" x2="1000" y1={tick} y2={tick}
             stroke="var(--border)" strokeDasharray={tick === 200 ? undefined : '4 4'} vectorEffect="non-scaling-stroke" />)}
-          {directions.map(({ key }) => <g key={key} className={key}>
+          {series.map(({ key }) => <g key={key} className={key}>
             <defs><linearGradient id={`fill-${key}`} x1="0" x2="0" y1="0" y2="1">
-              <stop stopColor="currentColor" stopOpacity=".18" />
-              <stop offset="1" stopColor="currentColor" stopOpacity=".015" />
+              <stop stopColor="currentColor" stopOpacity=".27" />
+              <stop offset="1" stopColor="currentColor" stopOpacity=".025" />
             </linearGradient></defs>
             {groups.map(group => {
               const path = group.map(p => `${x(p)},${y(p[key])}`).join(' ')
@@ -144,16 +119,24 @@ function Plot({ data }: { data: Traffic }) {
                 stroke="currentColor" strokeWidth="5" strokeLinecap="round" vectorEffect="non-scaling-stroke" />
               return <g key={group[0].time}>
                 <polygon points={`${first},200 ${path} ${last},200`} fill={`url(#fill-${key})`} />
-                <polyline points={path} fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinejoin="round" strokeLinecap="round"
-                  strokeDasharray={key === 'up' ? '7 5' : undefined} vectorEffect="non-scaling-stroke" />
+                <polyline points={path} fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinejoin="round" strokeLinecap="round"
+                  vectorEffect="non-scaling-stroke" />
               </g>
             })}
           </g>)}
         </svg>
-        <div className="plot-cursor" aria-hidden data-selected={!!selected} data-equal={active.down === active.up}
+        <div className="plot-cursor" aria-hidden data-selected={!!selected} data-equal={!hidden && active.down === active.up}
           style={{ left: `${x(active) / 10}%` }}>
-          {directions.map(({ key }) => <i key={key} className={key} style={{ top: `${y(active[key]) / 2}%` }} />)}
+          {series.map(({ key }) => <i key={key} className={key} style={{ top: `${y(active[key]) / 2}%` }} />)}
         </div>
+        {!selected && !peak && <span className="idle-label">这段时间没有{hidden ? series[0].label : ''}流量</span>}
+        {selected && <div className="plot-bubble" aria-hidden
+          style={x(selected) > 500 ? { right: `calc(${100 - x(selected) / 10}% + 12px)` } : { left: `calc(${x(selected) / 10}% + 12px)` }}>
+          <strong>{clock.format(selected.time * 1000)}</strong>
+          {series.map(({ key, label }) => <span key={key}>
+            <i className={key} />{label}<b>{format(selected[key], true)}</b>
+          </span>)}
+        </div>}
         <div className="plot-times" aria-hidden>{(duration < 4 ? [0, 4] : [0, 1, 2, 3, 4]).map(i =>
           <span key={i} style={{ left: `${i * 25}%` }}>{clock.format((start + i * duration / 4) * 1000)}</span>)}</div>
       </div>
@@ -164,67 +147,123 @@ function Plot({ data }: { data: Traffic }) {
 function Totals({ data }: { data: Traffic }) {
   const totals = [['今日流量', data.today], ['本月流量', data.month], ['累计流量', data.total]] as const
   return <dl className="totals">
-    <div><dt><UsersRound className="size-4" />在线用户</dt><dd>{data.available ? data.online : '—'}</dd></div>
-    {totals.map(([name, bytes]) => {
-      const [value, unit] = quantity(bytes)
-      return <div key={name}>
-        <dt>{name}</dt><dd>{!data.available && !data.days.length ? '—' : <>{value} <small>{unit}</small></>}</dd>
-      </div>
-    })}
+    <div><dt><MonitorSmartphone className="size-4" />在线连接</dt><dd>{data.available ? data.online : '—'}</dd></div>
+    {totals.map(([name, bytes]) => <div key={name}>
+      <dt>{name}</dt><dd><Amount bytes={data.available || data.days.length ? bytes : undefined} /></dd>
+    </div>)}
   </dl>
 }
 
-export function LiveMonitor() {
-  const { data, error, refresh } = useQuery('traffic', 3000)
-  return <section aria-label="实时流量" className="monitor">
-    <div className="flex items-center justify-between gap-2">
-      <h2>实时流量</h2>
-      <a href="#traffic" className="sub-link">查看统计<ChevronRight className="size-4" /></a>
+function Usage({ data }: { data: Traffic }) {
+  const [date, setDate] = useState<string>()
+  const week = recentUsage(data)
+  const peak = Math.max(1, ...week.map(day => day.bytes ?? 0))
+  const selected = week.find(day => day.date === date) ?? week[6]
+  const hasTotals = data.available || data.days.length > 0
+  return <section className="sheet usage">
+    <div className="panel-title">
+      <h2><ChartColumn />近 7 天用量 <small>UTC</small></h2>
+      <a href="#traffic" className="sub-link">查看明细<ChevronRight size={15} /></a>
     </div>
-    {!data ? <Loading error={error} refresh={refresh} /> : <>
-      {data.available && data.live.length >= 2 && data.live[data.live.length - 1].time > data.live[0].time
-        ? <Plot data={data} /> : <>
-          <RateLine data={data} />
-          <div className="empty-chart" role="status">
-            <RadioTower className="size-7" />{data.available ? '正在等待下一次流量采样…' : '暂无实时数据，请检查节点服务和流量统计接口。'}
-          </div>
-        </>}
-      <Totals data={data} />
-    </>}
+    <div className="week-bars" role="group" aria-label="近 7 天流量，按 UTC 日期统计"
+      onPointerLeave={e => { if (e.pointerType === 'mouse') setDate(undefined) }}
+      onBlur={() => setDate(undefined)} onKeyDown={e => { if (e.key === 'Escape') setDate(undefined) }}>
+      {week.map(day => <button type="button" key={day.date} aria-pressed={selected.date === day.date}
+        aria-label={`${day.date}，${day.bytes === undefined ? '暂无记录' : format(day.bytes)}`}
+        onPointerEnter={e => { if (e.pointerType === 'mouse') setDate(day.date) }}
+        onFocus={() => setDate(day.date)} onClick={() => setDate(day.date)}>
+        <span className="bar-track" data-empty={day.bytes === undefined}>
+          {selected.date === day.date && <span className="day-reading" aria-hidden data-active={!!date}>
+            <span className="sr-only">{day.today ? '今日流量' : day.date}</span>
+            {day.bytes === undefined ? '暂无记录' : format(day.bytes)}
+          </span>}
+          <i style={{ height: `${100 * (day.bytes ?? 0) / peak}%` }} />
+        </span>
+        {day.today ? '今天' : day.date.slice(5).replace('-', '/')}
+      </button>)}
+    </div>
+    <dl className="periods">
+      <div><dt><CalendarDays />本月流量</dt><dd><Amount bytes={hasTotals ? data.month : undefined} /></dd></div>
+      <div><dt><Database />累计流量</dt><dd><Amount bytes={hasTotals ? data.total : undefined} /></dd></div>
+    </dl>
   </section>
+}
+
+export function LiveMonitor({ data: snapshot, stopped, unrecognized }: { data: Traffic; stopped: boolean; unrecognized?: number }) {
+  const [minutes, setMinutes] = useState(6)
+  const [hidden, setHidden] = useState<Direction>()
+  // systemd can already be stopped while the final sample is still available.
+  const data = stopped ? { ...snapshot, available: false } : snapshot
+  const points = recentSamples(data.live, minutes)
+  const latest = points.at(-1)
+  const ready = data.available && latest && latest.time > points[0].time
+  return <div className="monitor">
+    <Readings data={data} unrecognized={unrecognized} />
+    <section aria-label="实时流量" className="sheet live">
+      <div className="panel-title">
+        <h2><Activity />实时速率</h2>
+        <div className="legend" role="group" aria-label="显示速率曲线">
+          {directions.map(({ key, label }) => <button key={key} type="button" aria-pressed={hidden !== key}
+            title={(hidden === key ? '显示' : '隐藏') + label + '曲线'}
+            onClick={() => setHidden(hidden === key ? undefined : key)}>
+            <i className={key} />{label}
+          </button>)}
+        </div>
+        <div className="segments" role="group" aria-label="实时图表时长">
+          {[1, 3, 6].map(n => <button type="button" key={n} aria-pressed={minutes === n} onClick={() => setMinutes(n)}>
+            {n} 分钟
+          </button>)}
+        </div>
+      </div>
+      {ready ? <Plot points={points} hidden={hidden} /> : <div className="empty-chart" role="status">
+        <RadioTower className="size-7" />
+        {stopped ? '服务已停止，可在上方「服务操作」中启动。'
+          : data.available ? '正在等待下一次流量采样…' : '实时数据暂不可用，正在自动重试。'}
+      </div>}
+      <div className="live-footer">
+        <span className={data.available ? 'collecting' : ''}>{data.available ? '每 3 秒刷新' : stopped ? '采样已暂停' : '等待采样'}</span>
+        {ready && <span>最近采样 {clock.format(latest.time * 1000)}</span>}
+      </div>
+    </section>
+    <Usage data={data} />
+  </div>
 }
 
 export function History() {
   const { data, error, pending, refresh } = useQuery('traffic', 30000)
   const [limit, setLimit] = useState(7)
   if (!data) return <Loading error={error} refresh={refresh} />
-  const days = [...data.days].sort((a, b) => b.date.localeCompare(a.date)).slice(0, limit || undefined)
-  const max = days.reduce((n, day) => Math.max(n, day.up + day.down), 1)
+  const { days, down, up, max } = summarizeDays(data.days, limit)
   return <section className="sheet history">
     <div className="flex flex-wrap items-center justify-between gap-3">
-      <h2>流量用量</h2>
+      <h2><ChartColumn />用量概览</h2>
       <Button variant="outline" size="sm" onClick={refresh} disabled={pending}><RefreshCw />刷新</Button>
     </div>
     <p className="hint mt-2">按 UTC 自然日汇总客户端上传和下载量，累计值从开始采集时算起。</p>
     {!data.available && <p className="mt-3 text-sm text-muted-foreground">当前无法获取实时数据，以下仅显示已保存的记录。</p>}
     <Totals data={data} />
     <div className="flex flex-wrap items-center justify-between gap-2">
-      <h2>每日明细</h2>
+      <h2><CalendarDays />每日明细</h2>
       <div className="segments" role="group" aria-label="显示记录数">
         {[7, 30, 0].map(n => <button type="button" key={n} aria-pressed={limit === n} onClick={() => setLimit(n)}>
           {n ? `最近 ${n} 条` : '全部'}
         </button>)}
       </div>
     </div>
+    {days.length > 0 && <div className="selection-summary" aria-live="polite">
+      <strong>{days.length} 条记录共 {format(down + up)}</strong>
+      <span className="down"><ArrowDownToLine />下载 {format(down)}</span>
+      <span className="up"><ArrowUpFromLine />上传 {format(up)}</span>
+    </div>}
     {!days.length ? <p className="empty-chart">暂无历史记录，开始采集后将在这里显示。</p> : <table>
       <thead><tr><th>日期</th><th className="down">下载</th><th className="up">上传</th><th>合计</th></tr></thead>
       <tbody>{days.map(day => <tr key={day.date}>
         <th scope="row">{day.date}</th><td>{format(day.down)}</td><td>{format(day.up)}</td>
         <td>{format(day.up + day.down)}
-          <svg viewBox={`0 0 ${max} 1`} preserveAspectRatio="none" aria-hidden>
-            <rect fill="var(--primary)" width={day.down} height="1" />
-            <rect fill="var(--sea)" x={day.down} width={day.up} height="1" />
-          </svg>
+          <span className="day-bar" aria-hidden>
+            <i style={{ width: `${100 * day.down / max}%` }} />
+            <i style={{ width: `${100 * day.up / max}%` }} />
+          </span>
         </td>
       </tr>)}</tbody>
     </table>}

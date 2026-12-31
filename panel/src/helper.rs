@@ -76,14 +76,14 @@ fn action(op: &str, data: &Value) -> Result<(String, Option<Settings>)> {
                 "invalid settings"
             );
             ensure!(
-                s.password.is_empty()
-                    || ((8..=128).contains(&s.password.len())
-                        && s.password
-                            .bytes()
-                            .all(|c| c.is_ascii_alphanumeric() || b"._~@+=-".contains(&c))),
+                s.password.is_empty() || crate::devices::valid_password(&s.password),
                 "invalid password"
             );
             Ok(("apply".into(), Some(s)))
+        }
+        "sources" | "enable-auth" if data.is_null() => Ok((op.into(), None)),
+        "device-share" if data.as_str().is_some_and(crate::devices::valid_password) => {
+            Ok((op.into(), None))
         }
         "config" | "status" | "logs" | "share" | "diagnose" => Ok((op.into(), None)),
         "service" => match data["action"].as_str() {
@@ -129,10 +129,15 @@ pub async fn request(op: &str, data: Value) -> Result<Value, ApiError> {
             16 => "更新失败，请检查发布文件、校验值和网络连接",
             17 => "没有可用的配置备份",
             18 => "节点含自定义配置或与脚本参数不一致。为保护原有设置，请在服务器上编辑配置。",
+            19 => "读取节点连接记录失败，请检查系统日志服务和访问权限。",
+            20 => "请用最新版安装脚本的菜单 6 更新 hy2 命令，再启用面板认证。",
+            21 => "启用失败，请检查本机 TCP 19998、认证服务和节点配置。",
+            22 => "节点密码由面板认证管理，请前往设备密码页面。",
+            23 => "备份的认证模式与当前模式不同，已取消恢复，避免重新启用旧密码。",
             _ => "操作失败，请检查 hy2-helper 服务日志",
         };
         let status = match code {
-            10 | 12 | 15 | 17 | 18 => StatusCode::BAD_REQUEST,
+            10 | 12 | 15 | 17 | 18 | 20 | 22 | 23 => StatusCode::BAD_REQUEST,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
         return Err(ApiError(status, msg));
@@ -142,6 +147,12 @@ pub async fn request(op: &str, data: Value) -> Result<Value, ApiError> {
 
 async fn execute(op: &str, data: Value) -> Result<Value> {
     let (name, settings) = action(op, &data)?;
+    if name == "sources" {
+        // Only the helper can read the journal. Never forward raw entries to the panel.
+        return Ok(crate::sources::journal()
+            .await
+            .unwrap_or_else(|_| json!({"failure":19})));
+    }
     // GNU timeout signals the process group; allow the EXIT trap to roll back.
     let mut cmd = Command::new("/usr/bin/timeout");
     cmd.env_clear()
@@ -163,7 +174,12 @@ async fn execute(op: &str, data: Value) -> Result<Value> {
         .kill_on_drop(true);
     let mut child = cmd.spawn()?;
     let mut stdin = child.stdin.take().unwrap();
-    if let Some(s) = settings {
+    if name == "device-share" {
+        stdin
+            .write_all(data.as_str().context("missing device password")?.as_bytes())
+            .await?;
+        stdin.write_all(b"\n").await?;
+    } else if let Some(s) = settings {
         // Secrets never appear in command arguments or the journal.
         let input = format!(
             "{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
@@ -193,9 +209,9 @@ async fn execute(op: &str, data: Value) -> Result<Value> {
             json!({"active":next()?=="active","enabled":next()?=="enabled","since":next()?,"version":next()?,"port":next()?,"sni":next()?,"pinSHA256":next()?,"backup":next()?=="yes"})
         }
         "config" => {
-            json!({"port":next()?,"hop":next()?.parse::<u32>()?,"sni":next()?,"masquerade":next()?,"bandwidth":next()?.parse::<u32>()?})
+            json!({"port":next()?,"hop":next()?.parse::<u32>()?,"sni":next()?,"masquerade":next()?,"bandwidth":next()?.parse::<u32>()?,"managed":crate::devices::managed()})
         }
-        "share" => {
+        "share" | "device-share" => {
             json!({"url":next()?,"official":next()?,"yaml":next()?,"json":next()?,"clash":next()?,"pinSHA256":next()?})
         }
         "logs" | "diagnose" => json!({"text":text}),

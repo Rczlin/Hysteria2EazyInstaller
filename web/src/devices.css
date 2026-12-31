@@ -1,0 +1,53 @@
+.device-header, .device-name, .device-actions, .device-usage dt, .device-setup {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.device-header { flex-wrap: wrap; justify-content: space-between; margin-bottom: 10px; }
+.device-setup { align-items: flex-start; margin-top: 20px; padding: var(--inset); gap: 20px; border-radius: 16px; background: var(--muted); }
+.device-setup > svg, .device-name > svg { color: var(--primary); flex: none; }
+.device-setup > svg { width: 34px; height: 34px; }
+.device-setup h3 { font-weight: 650; font-size: 1.125rem; }
+.device-setup p { font-size: .875rem; line-height: 1.7; color: var(--muted-foreground); margin-top: 6px; max-width: 66ch; }
+.device-list { margin-block: 20px 16px; }
+.device-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(310px, 1.55fr) 284px;
+  align-items: center;
+  gap: 20px;
+  padding: 20px 12px;
+  border-block-start: 1px solid var(--border);
+}
+.device-row:last-child { border-block-end: 1px solid var(--border); }
+.device-row[data-new=true] { background: color-mix(in srgb, var(--accent) 55%, transparent); }
+.device-name > svg { width: 38px; height: 38px; padding: 8px; border-radius: 12px; background: var(--accent); }
+.device-name h3 { font-weight: 660; overflow-wrap: anywhere; }
+.device-name span { display: inline-flex; align-items: center; gap: 6px; margin-top: 4px; color: var(--muted-foreground); font-size: .75rem; }
+.device-name [data-enabled=true] { color: var(--primary); }
+.device-name span::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.device-usage { display: grid; grid-template-columns: .8fr 1fr 1fr; gap: 8px; }
+.device-usage dt { color: var(--muted-foreground); font-size: .8125rem; gap: 4px; }
+.device-usage dt svg { width: 14px; height: 14px; }
+.device-usage dd { font-size: 1rem; font-weight: 660; margin-top: 4px; overflow-wrap: anywhere; }
+.device-actions { gap: 6px; }
+.device-actions button { font-size: .8125rem; }
+.device-actions .delete-device { color: var(--warning); }
+.device-actions .delete-device:hover { background: color-mix(in srgb, var(--warning) 10%, var(--card)); }
+@media (max-width: 940px) {
+  .device-row { grid-template-columns: minmax(0, 1fr) 284px; gap: 14px; padding-inline: 0; }
+  .device-usage { grid-column: 1 / -1; grid-row: 2; }
+}
+@media (max-width: 640px) {
+  .device-setup { gap: 12px; }
+  .device-setup > svg { display: none; }
+  .device-setup h3 { font-size: 1rem; }
+  .device-row { grid-template-columns: minmax(0, 1fr); }
+  .device-usage dt { font-size: .75rem; }
+  .device-usage dd { font-size: .875rem; }
+  .device-actions button { padding-inline: 10px; }
+  .device-actions .delete-device { margin-left: auto; }
+}
+@media (max-width: 380px) {
+  .device-actions button { padding-inline: 8px; }
+  .device-usage dt svg { display: none; }
+}

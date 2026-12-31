@@ -73,11 +73,13 @@ export function CopyButton({ value, label = '复制', primary = false }: {
   </Button>
 }
 
-export type Confirmation = { title: string; description: string; action: string; danger?: boolean; submit: () => Promise<void> }
+export type Confirmation = {
+  title: string; description: string; action: string; danger?: boolean; submit: () => Promise<void>; returnFocus?: HTMLElement
+}
 
 export function ConfirmDialog({ confirmation, close }: { confirmation: Confirmation; close: () => void }) {
   const { pending, error, run } = useAction()
-  return <Dialog title={confirmation.title} description={confirmation.description} onClose={close} busy={pending}>
+  return <Dialog title={confirmation.title} description={confirmation.description} onClose={close} busy={pending} returnFocus={confirmation.returnFocus}>
     <Notice>{error}</Notice>
     <div className="mt-5 flex justify-end gap-2">
       <Button variant="outline" disabled={pending} onClick={close}>取消</Button>

@@ -20,3 +20,12 @@ export function validPanelPassword(value: string) {
   const length = new TextEncoder().encode(value).length
   return length >= 12 && length <= 128
 }
+
+export function validNodePassword(value: string) {
+  return /^[A-Za-z0-9._~@+=-]{8,128}$/.test(value)
+}
+
+export function validDeviceName(value: string) {
+  const name = value.trim()
+  return !!name && [...name].length <= 32 && !/\p{Cc}/u.test(name)
+}

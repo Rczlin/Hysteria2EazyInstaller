@@ -15,6 +15,7 @@ const SECRET_PATH: &str = "/etc/hy2-panel/stats.secret";
 const DATABASE_PATH: &str = "/var/lib/hy2-panel/traffic.db";
 const TRAFFIC_URL: &str = "http://127.0.0.1:19999/traffic";
 const ONLINE_URL: &str = "http://127.0.0.1:19999/online";
+const KICK_URL: &str = "http://127.0.0.1:19999/kick";
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(3);
 const SAVE_INTERVAL: Duration = Duration::from_secs(30);
 const STALE_AFTER: Duration = Duration::from_secs(12);
@@ -44,6 +45,23 @@ impl Traffic {
             .expect("traffic state lock poisoned")
             .snapshot(Utc::now(), Instant::now())
     }
+
+    pub fn usage(&self, id: &str) -> Value {
+        self.state
+            .read()
+            .expect("traffic state lock poisoned")
+            .usage(id, Instant::now())
+    }
+}
+
+pub(crate) fn credential_id(id: &str) -> bool {
+    id == "user"
+        || id.strip_prefix("d-").is_some_and(|hex| {
+            hex.len() == 32
+                && hex
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
 }
 
 // Hysteria's traffic logger is already client-relative: tx is upload and rx is
@@ -55,10 +73,44 @@ struct Counters {
 }
 
 #[derive(Default)]
-struct Day {
+struct Usage {
     up: u64,
     down: u64,
     dirty: bool,
+}
+
+impl Usage {
+    fn add(&mut self, up: u64, down: u64) {
+        self.up = self.up.saturating_add(up);
+        self.down = self.down.saturating_add(down);
+        self.dirty = true;
+    }
+}
+
+struct Sample {
+    counters: HashMap<String, Counters>,
+    online: u64,
+    connections: HashMap<String, u64>,
+}
+
+impl Sample {
+    fn new(
+        counters: HashMap<String, Counters>,
+        mut connections: HashMap<String, u64>,
+    ) -> Result<Self> {
+        let online = connections
+            .values()
+            .try_fold(0_u64, |total, count| total.checked_add(*count))
+            .context("online connection count overflow")?;
+        // Custom HY2 accounts still contribute to global totals. Only keep
+        // individual metrics for identifiers issued by this panel.
+        connections.retain(|id, _| credential_id(id));
+        Ok(Self {
+            counters,
+            online,
+            connections,
+        })
+    }
 }
 
 #[derive(Serialize)]
@@ -75,7 +127,9 @@ struct State {
     last_sample: Option<Instant>,
     rates: Option<(f64, f64)>,
     online: u64,
-    days: BTreeMap<NaiveDate, Day>,
+    connections: HashMap<String, u64>,
+    by_credential: HashMap<String, Usage>,
+    days: BTreeMap<NaiveDate, Usage>,
     total: u64,
     live: VecDeque<LivePoint>,
     dirty: bool,
@@ -95,6 +149,11 @@ impl State {
         }
         self.invocation = Some(id);
         self.dirty = true;
+    }
+
+    fn record(&mut self, now: DateTime<Utc>, tick: Instant, sample: Sample) {
+        self.connections = sample.connections;
+        self.observe(now, tick, sample.counters, sample.online);
     }
 
     fn observe(
@@ -123,6 +182,12 @@ impl State {
                 };
                 up = up.saturating_add(tx);
                 down = down.saturating_add(rx);
+                if (tx != 0 || rx != 0) && credential_id(id) {
+                    self.by_credential
+                        .entry(id.clone())
+                        .or_default()
+                        .add(tx, rx);
+                }
             }
         }
         self.dirty |= changed;
@@ -132,10 +197,7 @@ impl State {
         // date on which it was observed; do not invent a split across midnight
         // or replay pre-monitoring traffic as today's usage.
         if up != 0 || down != 0 {
-            let day = self.days.entry(now.date_naive()).or_default();
-            day.up = day.up.saturating_add(up);
-            day.down = day.down.saturating_add(down);
-            day.dirty = true;
+            self.days.entry(now.date_naive()).or_default().add(up, down);
             self.total = self.total.saturating_add(up).saturating_add(down);
         }
 
@@ -173,15 +235,31 @@ impl State {
         self.last_sample = None;
         self.rates = None;
         self.online = 0;
+        self.connections.clear();
     }
 
-    fn snapshot(&self, now: DateTime<Utc>, tick: Instant) -> Value {
-        let available = !self.storage_failed
+    fn available(&self, tick: Instant) -> bool {
+        !self.storage_failed
             && self.rates.is_some()
             && self
                 .last_sample
                 .and_then(|last| tick.checked_duration_since(last))
-                .is_some_and(|age| age <= STALE_AFTER);
+                .is_some_and(|age| age <= STALE_AFTER)
+    }
+
+    fn usage(&self, id: &str, tick: Instant) -> Value {
+        let totals = self.by_credential.get(id);
+        let online = (credential_id(id) && self.available(tick))
+            .then(|| self.connections.get(id).copied().unwrap_or(0));
+        json!({
+            "up": totals.map_or(0, |usage| usage.up),
+            "down": totals.map_or(0, |usage| usage.down),
+            "online": online,
+        })
+    }
+
+    fn snapshot(&self, now: DateTime<Utc>, tick: Instant) -> Value {
+        let available = self.available(tick);
         let (up, down) = if available {
             self.rates.unwrap()
         } else {
@@ -227,8 +305,12 @@ impl State {
     fn saved(&mut self) {
         self.dirty = false;
         self.storage_failed = false;
-        for day in self.days.values_mut() {
-            day.dirty = false;
+        for usage in self
+            .days
+            .values_mut()
+            .chain(self.by_credential.values_mut())
+        {
+            usage.dirty = false;
         }
     }
 }
@@ -260,6 +342,11 @@ impl Store {
                  tx INTEGER NOT NULL CHECK(tx >= 0),
                  rx INTEGER NOT NULL CHECK(rx >= 0)
              );
+             CREATE TABLE IF NOT EXISTS credential_usage (
+                 id TEXT PRIMARY KEY,
+                 up INTEGER NOT NULL CHECK(up >= 0),
+                 down INTEGER NOT NULL CHECK(down >= 0)
+             );
              CREATE TABLE IF NOT EXISTS traffic_meta (
                  id INTEGER PRIMARY KEY CHECK(id = 1),
                  invocation TEXT,
@@ -290,12 +377,33 @@ impl Store {
             state.total = state.total.saturating_add(up).saturating_add(down);
             state.days.insert(
                 date,
-                Day {
+                Usage {
                     up,
                     down,
                     dirty: false,
                 },
             );
+        }
+        // Additive migration: historical global totals cannot be attributed
+        // retroactively. Keep the persisted counters as the starting baseline.
+        let mut statement = self
+            .connection
+            .prepare("SELECT id, up, down FROM credential_usage")?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                Usage {
+                    up: row.get(1)?,
+                    down: row.get(2)?,
+                    dirty: false,
+                },
+            ))
+        })?;
+        for row in rows {
+            let (id, usage) = row?;
+            if credential_id(&id) {
+                state.by_credential.insert(id, usage);
+            }
         }
         let initialized: bool = self
             .connection
@@ -346,6 +454,15 @@ impl Store {
             )?;
             for (date, day) in state.days.iter().filter(|(_, day)| day.dirty) {
                 statement.execute(params![date.to_string(), day.up, day.down])?;
+            }
+        }
+        {
+            let mut statement = transaction.prepare_cached(
+                "INSERT INTO credential_usage(id, up, down) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(id) DO UPDATE SET up=excluded.up, down=excluded.down",
+            )?;
+            for (id, usage) in state.by_credential.iter().filter(|(_, usage)| usage.dirty) {
+                statement.execute(params![id, usage.up, usage.down])?;
             }
         }
         transaction.execute("DELETE FROM traffic_counters", [])?;
@@ -405,7 +522,7 @@ async fn get_json<T: DeserializeOwned>(
     Ok(serde_json::from_slice(&body)?)
 }
 
-async fn sample(client: &Client) -> Result<(HashMap<String, Counters>, u64)> {
+async fn stats_secret() -> Result<HeaderValue> {
     // Re-read the small secret to pick up installer rotations without keeping
     // an obsolete credential for the lifetime of the web process.
     let secret = tokio::fs::read_to_string(SECRET_PATH)
@@ -415,15 +532,38 @@ async fn sample(client: &Client) -> Result<(HashMap<String, Counters>, u64)> {
     ensure!(!secret.is_empty(), "statistics secret is empty");
     let mut secret = HeaderValue::from_str(secret).context("invalid statistics secret")?;
     secret.set_sensitive(true);
+    Ok(secret)
+}
+
+fn kick_request(client: &Client, id: &str, secret: HeaderValue) -> reqwest::RequestBuilder {
+    client
+        .post(KICK_URL)
+        .header(AUTHORIZATION, secret)
+        .json(&[id])
+}
+
+/// HY2 only consumes a kick when the ID next passes traffic. Revoking
+/// credentials must happen independently, before requesting a disconnect.
+pub async fn kick(id: &str) -> Result<()> {
+    ensure!(credential_id(id), "invalid credential id");
+    let response = kick_request(&local_client()?, id, stats_secret().await?)
+        .send()
+        .await?;
+    ensure!(
+        response.status() == StatusCode::OK,
+        "kick endpoint returned {}",
+        response.status()
+    );
+    Ok(())
+}
+
+async fn sample(client: &Client) -> Result<Sample> {
+    let secret = stats_secret().await?;
     let (traffic, online) = tokio::try_join!(
         get_json::<HashMap<String, Counters>>(client, TRAFFIC_URL, &secret),
         get_json::<HashMap<String, u64>>(client, ONLINE_URL, &secret),
     )?;
-    let online = online
-        .values()
-        .try_fold(0_u64, |total, count| total.checked_add(*count))
-        .context("online connection count overflow")?;
-    Ok((traffic, online))
+    Sample::new(traffic, online)
 }
 
 async fn collect(shared: Weak<RwLock<State>>) {
@@ -474,10 +614,10 @@ async fn collect(shared: Weak<RwLock<State>>) {
                 .ok()
                 .and_then(|v| v.into_os_string().into_string().ok());
         match sample(&client).await {
-            Ok((counters, online)) => {
+            Ok(sample) => {
                 let mut state = state.write().expect("traffic state lock poisoned");
                 state.set_invocation(invocation);
-                state.observe(Utc::now(), Instant::now(), counters, online);
+                state.record(Utc::now(), Instant::now(), sample);
                 sampling_failed = false;
             }
             Err(error) => {
@@ -548,6 +688,137 @@ mod tests {
             .iter()
             .map(|&(id, tx, rx)| (id.to_owned(), Counters { tx, rx }))
             .collect()
+    }
+
+    const DEVICE: &str = "d-1234567890abcdef1234567890abcdef";
+
+    #[test]
+    fn credentials_count_independent_deltas_without_exposing_ids_in_snapshots() {
+        let now = wall("2026-12-01T12:00:00Z");
+        let tick = Instant::now();
+        let mut state = State::default();
+        state.observe(now, tick, counters(&[("user", 50, 60)]), 1);
+        assert_eq!(
+            state.usage("user", tick),
+            json!({"up":0, "down":0, "online":null})
+        );
+        let next = tick + Duration::from_secs(3);
+        let sample = Sample::new(
+            counters(&[("user", 55, 80), (DEVICE, 11, 17), ("other", 1, 2)]),
+            HashMap::from([(DEVICE.into(), 2), ("other".into(), 1)]),
+        )
+        .unwrap();
+        state.record(now, next, sample);
+        assert_eq!(
+            state.usage("user", next),
+            json!({"up":5,"down":20,"online":0})
+        );
+        assert_eq!(
+            state.usage(DEVICE, next),
+            json!({"up":11,"down":17,"online":2})
+        );
+        assert_eq!(
+            state.usage("other", next),
+            json!({"up":0,"down":0,"online":null})
+        );
+        assert_eq!(state.by_credential.len(), 2);
+        let view = state.snapshot(now, next);
+        assert_eq!(view["online"], 3);
+        assert_eq!(view["total"], 56);
+        assert!(!view.to_string().contains(DEVICE));
+        assert_eq!(
+            state.usage(DEVICE, next + STALE_AFTER + Duration::from_secs(1))["online"],
+            Value::Null
+        );
+        state.storage_failed = true;
+        assert_eq!(state.usage(DEVICE, next)["online"], Value::Null);
+        state.unavailable();
+        assert_eq!(
+            state.usage(DEVICE, next),
+            json!({"up":11,"down":17,"online":null})
+        );
+    }
+
+    #[test]
+    fn existing_db_keeps_history_and_credentials_survive_counter_resets() {
+        let mut store = Store::from_connection(Connection::open_in_memory().unwrap()).unwrap();
+        let now = wall("2026-12-01T12:00:00Z");
+        let tick = Instant::now();
+        // Reopen a version-1 database created before per-credential accounting.
+        store
+            .connection
+            .execute_batch(
+                "DROP TABLE credential_usage;
+             INSERT INTO traffic_days VALUES ('2026-11-30', 3000, 1000);
+             INSERT INTO traffic_counters VALUES ('user', 1, 2);
+             INSERT INTO traffic_meta VALUES (1, 'a', 1);",
+            )
+            .unwrap();
+        store = Store::from_connection(store.connection).unwrap();
+        let mut state = store.load().unwrap();
+        state.observe(
+            now,
+            tick,
+            counters(&[("user", 11, 14), (DEVICE, 50, 60)]),
+            2,
+        );
+        store.save(&state).unwrap();
+        let mut state = store.load().unwrap();
+        assert_eq!(state.total, 4132);
+        assert_eq!(
+            state.usage("user", tick),
+            json!({"up":10,"down":12,"online":null})
+        );
+        state.observe(now, tick, counters(&[(DEVICE, 5, 7)]), 0);
+        store.save(&state).unwrap();
+        let mut state = store.load().unwrap();
+        state.set_invocation(Some("b".into()));
+        state.observe(now, tick, counters(&[(DEVICE, 8, 11)]), 0);
+        store.save(&state).unwrap();
+        let restored = Traffic {
+            state: Arc::new(RwLock::new(store.load().unwrap())),
+        };
+        assert_eq!(
+            restored.usage(DEVICE),
+            json!({"up":63,"down":78,"online":null})
+        );
+        assert_eq!(
+            restored.usage("user"),
+            json!({"up":10,"down":12,"online":null})
+        );
+    }
+
+    #[tokio::test]
+    async fn only_stable_credential_ids_can_be_kicked() {
+        assert!(credential_id("user"));
+        assert!(credential_id(DEVICE));
+        for id in [
+            "",
+            "User",
+            "user1",
+            "d-1234",
+            "d-1234567890abcdef1234567890abcdeF",
+            "d-1234567890abcdef1234567890abcdef0",
+        ] {
+            assert_eq!(
+                kick(id).await.unwrap_err().to_string(),
+                "invalid credential id"
+            );
+        }
+        let request = kick_request(
+            &local_client().unwrap(),
+            DEVICE,
+            HeaderValue::from_static("local-secret"),
+        )
+        .build()
+        .unwrap();
+        assert_eq!(request.url().as_str(), "http://127.0.0.1:19999/kick");
+        assert_eq!(request.method(), "POST");
+        assert_eq!(request.headers()[AUTHORIZATION], "local-secret");
+        assert_eq!(
+            request.body().unwrap().as_bytes().unwrap(),
+            json!([DEVICE]).to_string().as_bytes()
+        );
     }
 
     #[test]
@@ -806,24 +1077,29 @@ mod tests {
         let mut state = store.load().unwrap();
         let now = wall("2026-12-01T12:00:00Z");
         let tick = Instant::now();
-        state.observe(now, tick, counters(&[("node", 10, 20)]), 1);
+        state.observe(now, tick, counters(&[(DEVICE, 10, 20)]), 1);
         store.save(&state).unwrap();
         state.observe(
             now + chrono::Duration::seconds(3),
             tick + Duration::from_secs(3),
-            counters(&[("node", 40, 80)]),
+            counters(&[(DEVICE, 40, 80)]),
             1,
         );
         store.connection.execute_batch("CREATE TRIGGER reject_counter BEFORE INSERT ON traffic_counters BEGIN SELECT RAISE(ABORT, 'read-only fixture'); END;").unwrap();
         assert!(store.save(&state).is_err());
         let mut restored = store.load().unwrap();
+        assert!(restored.by_credential.is_empty());
         restored.observe(
             now + chrono::Duration::seconds(6),
             tick + Duration::from_secs(6),
-            counters(&[("node", 50, 100)]),
+            counters(&[(DEVICE, 50, 100)]),
             1,
         );
         assert_eq!(restored.snapshot(now, tick)["total"], 120);
+        assert_eq!(
+            restored.usage(DEVICE, tick),
+            json!({"up":40,"down":80,"online":null})
+        );
     }
 
     #[test]

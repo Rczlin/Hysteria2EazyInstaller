@@ -2,24 +2,37 @@ import { useCallback, useEffect, useState } from 'react'
 
 export type Session = { version: string; secure: boolean; panelPin: string }
 export type Status = {
-  active: boolean; enabled: boolean; since: string; version: string
+  active: boolean; enabled: boolean; since: string; version: string; serverTime?: number
   port: string; sni: string; pinSHA256: string; backup: boolean
 }
-export type Config = { port: string; hop: number; sni: string; masquerade: string; bandwidth: number }
+export type Config = { port: string; hop: number; sni: string; masquerade: string; bandwidth: number; managed: boolean }
 export type Rates = { up: number; down: number }
 export type Point = Rates & { time: number }
+export type Device = { id: string; name: string; enabled: boolean; usage: Rates & { online: number | null } }
+export type DeviceAction =
+  | { action: 'enable' }
+  | { action: 'create'; name: string }
+  | { action: 'rotate'; id: string; password?: string }
+  | { action: 'disable' | 'resume' | 'delete'; id: string }
+export type SourceEvent = { ip: string; port: number; time: number; local: boolean; device?: string }
+export type Sources = { events: SourceEvent[]; known: string[]; now: number; truncated: boolean; skipped: number }
 export type Traffic = {
   available: boolean; online: number; today: number; month: number; total: number
+  serverTime?: number
   live: Point[]; days: (Rates & { date: string })[]
 } & Rates
 export type Service = 'start' | 'stop' | 'restart' | 'backup' | 'restore' | 'update-core' | 'update-panel'
 type ReadAPI = {
+  devices: { managed: boolean; devices: Device[] }
+  sources: Sources
   session: Session; status: Status; config: Config; traffic: Traffic; logs: { text: string }
   share: Record<'url' | 'official' | 'yaml' | 'json' | 'clash' | 'pinSHA256', string>
 }
 type WriteAPI = {
+  device: DeviceAction
+  source: { ip: string; known: boolean }
   login: { password: string }; logout: Record<string, never>; password: { current: string; password: string }
-  config: Config & { password: string; reissue: boolean }
+  config: Omit<Config, 'managed'> & { password: string; reissue: boolean }
   service: { action: Service }; diagnose: Record<string, never>
 }
 
@@ -61,11 +74,16 @@ async function request<T>(op: string, body?: object, signal?: AbortSignal): Prom
     throw new ApiError(reason || `请求失败（HTTP ${response.status}）`, response.status)
   }
   if (!data) throw new ApiError('未收到有效数据，请刷新后确认结果。', response.status)
+  if (op === 'traffic' || op === 'status') {
+    // Use the server clock for uptime and UTC day boundaries, including idle nodes.
+    const serverTime = Date.parse(response.headers.get('Date') ?? '')
+    if (Number.isFinite(serverTime)) data.serverTime = serverTime
+  }
   return data
 }
 
 export function post<K extends keyof WriteAPI>(op: K, body: WriteAPI[K]) {
-  return request<K extends 'diagnose' ? { text: string } : object>(op, body)
+  return request<K extends 'diagnose' ? { text: string } : K extends 'device' ? { id?: string; kick?: boolean } : object>(op, body)
 }
 
 export function session(signal?: AbortSignal) {
@@ -77,8 +95,20 @@ export function message(error: unknown) {
 }
 
 export function useQuery<K extends keyof ReadAPI>(op: K, interval = 0) {
+  const fetchData = useCallback((signal: AbortSignal) => request<ReadAPI[K]>(op, undefined, signal), [op])
+  return useData(fetchData, interval)
+}
+
+export function useShare(id?: string) {
+  const fetchData = useCallback((signal: AbortSignal) => id
+    ? request<ReadAPI['share']>('device-share', { id }, signal)
+    : request<ReadAPI['share']>('share', undefined, signal), [id])
+  return useData(fetchData, 0)
+}
+
+function useData<T>(fetchData: (signal: AbortSignal) => Promise<T>, interval: number) {
   const [revision, setRevision] = useState(0)
-  const [data, setData] = useState<ReadAPI[K]>()
+  const [data, setData] = useState<T>()
   const [error, setError] = useState('')
   const [pending, setPending] = useState(true)
   const refresh = useCallback(() => setRevision(value => value + 1), [])
@@ -89,7 +119,7 @@ export function useQuery<K extends keyof ReadAPI>(op: K, interval = 0) {
     async function load() {
       setPending(true)
       try {
-        const result = await request<ReadAPI[K]>(op, undefined, signal)
+        const result = await fetchData(signal)
         if (!signal.aborted) {
           setData(result)
           setError('')
@@ -105,7 +135,7 @@ export function useQuery<K extends keyof ReadAPI>(op: K, interval = 0) {
     }
     void load()
     return () => controller.abort()
-  }, [op, revision])
+  }, [fetchData, revision])
 
   useEffect(() => {
     if (pending || !interval) return

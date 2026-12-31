@@ -8,9 +8,23 @@ files=(config.yaml hy2.env cert.crt private.key)
 
 exec 9>/run/hy2-config.lock || exit 1
 case $operation in
-    logs|diagnose|share|status|config) flock -s -w 3 9 || exit 15 ;;
+    logs|diagnose|share|device-share|status|config) flock -s -w 3 9 || exit 15 ;;
     *) flock -n 9 || exit 15 ;;
 esac
+
+# Older panel upgrades changed only the binary. Upgrade an unmodified legacy
+# CLI from the same verified binary before it can write a password-only YAML.
+if [[ $operation == enable-auth ]] && ! declare -F panel_auth_enable >/dev/null; then
+    legacy=83208bc72697be4a69cc6e94d29c8c086b805d453a6e5289328c465c9c3ba874
+    [[ -f $HY2_CMD && ! -L $HY2_CMD && $(sha256sum "$HY2_CMD") == "$legacy  $HY2_CMD" ]] || exit 20
+    replacement=$(mktemp "$HY2_CMD.XXXXXX") || exit 20
+    if ! "$PANEL_BIN" installer > "$replacement" || ! bash -n "$replacement" ||
+       ! chown root:root "$replacement" || ! chmod 755 "$replacement" || ! mv -fT "$replacement" "$HY2_CMD"; then
+        rm -f -- "$replacement"
+        exit 20
+    fi
+    source /usr/bin/hy2 || exit 20
+fi
 if ! require_installed >/dev/null; then
     [[ $operation == restore || $operation == status ]] || exit 10
 fi
@@ -55,12 +69,21 @@ apply() {
     if [[ $operation == restore ]]; then
         local file
         for file in "${files[@]}"; do [[ -s $backup/$file ]] || exit 17; done
+        # Never bring a retired plaintext credential back through an old backup.
+        (
+            original=${auth_managed:-no}
+            # The live state file may be precisely what needs restoring.
+            if [[ -e $PANEL_DIR/auth.enabled || -e $PANEL_DIR/auth.secret ]]; then original=yes; fi
+            auth_managed=no
+            source "$backup/hy2.env" && [[ $auth_managed == "$original" ]]
+        ) || exit 23
         ( source "$backup/hy2.env" && [[ -z $(udp_port_occupants "$port" "${endport:-$port}") ]] ) || exit 12
     else
         cmp -s "$HY_CONF" <(render_config) || exit 18
         local ports interval domain site rate password renew
         read -r ports && read -r interval && read -r domain && read -r site &&
             read -r rate && read -r password && read -r renew || exit 1
+        if [[ ${auth_managed:-no} == yes && -n $password ]]; then exit 22; fi
         parse_port_config "$ports" || exit 1
         [[ -z $(udp_port_occupants "$port" "${endport:-$port}") ]] || exit 12
     fi
@@ -74,7 +97,10 @@ apply() {
         ufw_remove_rule
         restore_files "$backup" && load_state || exit 1
         # Keep custom YAML and rotate the managed stats secret if the panel was reinstalled.
-        if [[ $(head -n 1 "$HY_CONF") == '# hy2-panel begin' && $(sed -n '5p' "$HY_CONF") == '# hy2-panel end' ]]; then
+        if [[ ${auth_managed:-no} == yes ]]; then
+            # Use current secrets and the live device store, even after a reinstall.
+            [[ -e $PANEL_DIR/auth.enabled ]] && panel_auth_check && render_config > "$HY_CONF.tmp" && mv -f "$HY_CONF.tmp" "$HY_CONF" || exit 1
+        elif [[ $(head -n 1 "$HY_CONF") == '# hy2-panel begin' && $(sed -n '5p' "$HY_CONF") == '# hy2-panel end' ]]; then
             { stats_block && tail -n +6 "$HY_CONF"; } > "$HY_CONF.tmp" && mv -f "$HY_CONF.tmp" "$HY_CONF" || exit 1
         else
             exit 1
@@ -108,16 +134,22 @@ apply() {
 }
 
 redact() {
-    local line secret=''
+    local line secret='' callback=''
+    [[ -r $PANEL_DIR/auth.secret ]] && callback=$(<"$PANEL_DIR/auth.secret")
     [[ -r /etc/hy2-panel/stats.secret ]] && secret=$(< /etc/hy2-panel/stats.secret)
     while IFS= read -r line || [[ -n $line ]]; do
         [[ -n $auth_pwd ]] && line=${line//"$auth_pwd"/******}
         [[ -n $secret ]] && line=${line//"$secret"/******}
+        [[ -n $callback ]] && line=${line//"$callback"/******}
         printf '%s\n' "$line"
-    done | sed -E 's/\x1B\[[0-9;]*m//g'
+    done | sed -E 's/\x1B\[[0-9;]*m//g;s@(/auth/)[[:xdigit:]]{64}@\1******@g'
 }
 
 case $operation in
+    enable-auth)
+        declare -F panel_auth_enable >/dev/null || exit 20
+        panel_auth_enable >/dev/null || exit $?
+        ;;
     status)
         has_backup=no
         [[ -f $backup/hy2.env ]] && has_backup=yes
@@ -126,7 +158,12 @@ case $operation in
             "$("$HY_BIN" version | awk '/^Version:/{print $2;exit}')" "$(port_display)" "$hy_domain" "$(cert_pin)" "$has_backup"
         ;;
     config) printf '%s\0' "$(port_display)" "${hop_interval:-25}" "$hy_domain" "$proxysite" "${bandwidth_value:-0}" ;;
-    share)
+    share|device-share)
+        if [[ $operation == device-share ]]; then
+            [[ ${auth_managed:-no} == yes ]] && IFS= read -r auth_pwd && is_valid_password "$auth_pwd" || exit 22
+        elif [[ ${auth_managed:-no} == yes ]]; then
+            exit 22
+        fi
         generate_client_config >/dev/null && [[ $ip != YOUR_SERVER_IP && -n $pin_sha256 ]] || exit 11
         printf '%s\0' "$client_url_output" "$client_official_url_output" "$client_yaml_output" "$client_json_output" "$clash_line_output" "$pin_sha256"
         ;;

@@ -27,6 +27,9 @@ PANEL_UNIT=/etc/systemd/system/hy2-panel.service
 HELPER_UNIT=/etc/systemd/system/hy2-helper.service
 PANEL_RELEASE=https://raw.githubusercontent.com/Rczlin/Hysteria2EazyInstaller/refs/heads/dist
 PANEL_HOOK=/etc/letsencrypt/renewal-hooks/deploy/hy2-panel
+AUTH_UNIT=/etc/systemd/system/hy2-auth.service
+AUTH_SOCKET=/etc/systemd/system/hy2-auth.socket
+AUTH_DROPIN="$HY_UNIT.d/50-hy2-auth.conf"
 
 MIN_HOP_INTERVAL=5
 UDP_BUF_SIZE=16777216
@@ -47,6 +50,7 @@ firstport=""
 endport=""
 hop_interval=""
 auth_pwd=""
+auth_managed=no
 hy_domain=""
 insecure=1
 masq_type="string"
@@ -233,6 +237,7 @@ save_state(){
             printf 'endport=%q\n' "$endport"
             printf 'hop_interval=%q\n' "$hop_interval"
             printf 'auth_pwd=%q\n' "$auth_pwd"
+            printf 'auth_managed=%q\n' "$auth_managed"
             printf 'hy_domain=%q\n' "$hy_domain"
             printf 'insecure=%q\n' "$insecure"
             printf 'masq_type=%q\n' "$masq_type"
@@ -280,14 +285,16 @@ migrate_legacy_config(){
 }
 
 load_state(){
+    auth_managed=no
     if [[ -f $HY_ENV ]]; then
         # shellcheck source=/dev/null
-        . "$HY_ENV"
+        . "$HY_ENV" || return 1
         return 0
     fi
     if [[ -f $HY_CONF ]]; then
+        [[ ! -e $PANEL_DIR/auth.enabled && ! -e $PANEL_DIR/auth.secret ]] || return 1
         migrate_legacy_config
-        return 0
+        return $?
     fi
     return 1
 }
@@ -477,6 +484,18 @@ stats_config(){
     esac
 }
 
+auth_block(){
+    local secret
+    if [[ $auth_managed == yes ]]; then
+        secret=$(<"$PANEL_DIR/auth.secret") || return 1
+        [[ $secret =~ ^[a-f0-9]{64}$ && -z $auth_pwd ]] || return 1
+        printf '%s\n' 'auth:' '  type: http' '  http:' "    url: \"http://127.0.0.1:19998/auth/$secret\""
+    else
+        [[ -n $auth_pwd ]] || return 1
+        printf '%s\n' 'auth:' '  type: password' "  password: \"$auth_pwd\""
+    fi
+}
+
 render_config(){
     local listen_value
     if is_range_mode; then listen_value=":${firstport}-${endport}"; else listen_value=":$port"; fi
@@ -499,11 +518,9 @@ quic:
   initConnReceiveWindow: 33554432
   maxConnReceiveWindow: 33554432
 
-auth:
-  type: password
-  password: "$auth_pwd"
-
 EOF
+        auth_block || return 1
+        echo
         if [[ $limit_bandwidth == "yes" ]]; then
             cat << EOF || return 1
 bandwidth:
@@ -563,6 +580,10 @@ EOF
 
 generate_config(){
     local tmp="$HY_CONF.tmp"
+    if [[ $auth_managed != yes && -e $PANEL_DIR/auth.enabled && ${leaving_auth:-no} != yes ]]; then
+        red '设备密码已由面板管理，拒绝覆盖认证配置' >&2
+        return 1
+    fi
     mkdir -p "$HY_DIR" || return 1
     (umask 077; render_config > "$tmp") || return 1
     mv -f "$tmp" "$HY_CONF" || return 1
@@ -570,9 +591,20 @@ generate_config(){
     fix_permissions
 }
 
+panel_device_password(){
+    local password
+    password=$(runuser -u hy2-panel -- "$PANEL_BIN" "$1") || return 1
+    is_valid_password "$password" || return 1
+    printf '%s' "$password"
+}
+
 generate_client_config(){
+    local auth_pwd="$auth_pwd"
     local server_port_string last_ip insecure_bool transport_yaml="" transport_json="" encoded_pwd encoded_sni
     client_yaml_output="" client_json_output="" client_url_output="" client_official_url_output="" clash_line_output="" qr_text_output=""
+    if [[ $auth_managed == yes && -z $auth_pwd ]]; then
+        auth_pwd=$(panel_device_password export-default) || { red '默认密码不可用，请在面板选择启用的设备分享' >&2; return 1; }
+    fi
     pin_sha256=$(cert_pin) || { red "无法读取证书 SHA256，已停止生成节点" >&2; return 1; }
     if ! realip; then
         yellow "获取公网 IP 失败，分享链接中使用 YOUR_SERVER_IP 占位"
@@ -924,6 +956,120 @@ HOOK
         install -m 640 -g hy2-panel "$lineage/privkey.pem" "$PANEL_DIR/panel.key"
 }
 
+# 面板认证使用独立的 socket 单元。面板重启时 systemd 继续持有监听端口。
+panel_auth_check(){
+    systemctl is-active --quiet hy2-auth.socket && runuser -u hy2-panel -- "$PANEL_BIN" check-auth
+}
+
+panel_auth_install(){
+    umask 077
+    openssl rand -hex 32 > "$PANEL_DIR/auth.secret" && openssl rand 32 > "$PANEL_DIR/devices.key" || return 1
+    chown root:hy2-panel "$PANEL_DIR/auth.secret" "$PANEL_DIR/devices.key" &&
+        chmod 640 "$PANEL_DIR/auth.secret" "$PANEL_DIR/devices.key" || return 1
+    printf '%s\n' "$auth_pwd" | runuser -u hy2-panel -- "$PANEL_BIN" init-devices || return 1
+    cat > "$AUTH_SOCKET" <<'EOF' || return 1
+[Unit]
+Description=Hysteria 2 local authentication socket
+
+[Socket]
+ListenStream=127.0.0.1:19998
+Accept=no
+
+[Install]
+WantedBy=sockets.target
+EOF
+    cat > "$AUTH_UNIT" <<EOF || return 1
+[Unit]
+Description=Hysteria 2 credential verification
+Requires=hy2-auth.socket
+After=hy2-auth.socket
+
+[Service]
+User=hy2-panel
+Group=hy2-panel
+ExecStart=$PANEL_BIN authenticate
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectHome=true
+ProtectSystem=strict
+RestrictAddressFamilies=AF_INET AF_UNIX
+Restart=on-failure
+RestartSec=2
+EOF
+    [[ -d $(dirname "$AUTH_DROPIN") ]] || install -d -m 755 "$(dirname "$AUTH_DROPIN")" || return 1
+    cat > "$AUTH_DROPIN" <<'EOF' || return 1
+[Unit]
+Requires=hy2-auth.socket
+After=hy2-auth.socket
+EOF
+    chmod 644 "$AUTH_UNIT" "$AUTH_SOCKET" "$AUTH_DROPIN" && systemctl daemon-reload &&
+        systemctl enable --now hy2-auth.socket && panel_auth_check
+}
+
+panel_auth_cleanup(){
+    # Remove Requires before stopping the socket so systemd leaves HY2 running.
+    rm -f -- "$AUTH_DROPIN" && systemctl daemon-reload || return 1
+    systemctl disable --now hy2-auth.socket >/dev/null 2>&1
+    systemctl stop hy2-auth.service >/dev/null 2>&1
+    rm -f -- "$AUTH_UNIT" "$AUTH_SOCKET" "$PANEL_DIR/auth.secret" "$PANEL_DIR/devices.key" \
+        "$PANEL_DIR/auth.enabled" "$PANEL_DATA/devices.bin" && systemctl daemon-reload
+}
+
+panel_auth_switch() (
+    local target=$1 previous was_active=no path leaving_auth=no attempted=no
+    panel_installed && require_installed || exit 1
+    [[ -f $HY_CONF && ! -L $HY_CONF && -f $HY_ENV && ! -L $HY_ENV ]] || exit 1
+    if ! cmp -s "$HY_CONF" <(render_config); then
+        red '当前节点配置与脚本不一致，未替换认证设置' >&2
+        exit 18
+    fi
+    if [[ $target == yes ]]; then
+        [[ $auth_managed == no ]] && is_valid_password "$auth_pwd" || exit 1
+        for path in "$AUTH_UNIT" "$AUTH_SOCKET" "$AUTH_DROPIN" /{run,lib,usr/lib,usr/local/lib}/systemd/system/hy2-auth.{service,socket} "$PANEL_DIR/auth.secret" \
+            "$PANEL_DIR/devices.key" "$PANEL_DIR/auth.enabled" "$PANEL_DATA/devices.bin"; do
+            if [[ -e $path || -L $path ]]; then red "已有认证文件 $path，未覆盖" >&2; exit 1; fi
+        done
+    else
+        [[ $auth_managed == yes ]] || exit 1
+        leaving_auth=yes
+    fi
+    service_active && was_active=yes
+    previous=$(mktemp -d "$HY_DIR/.auth.XXXXXX") || exit 1
+    cp -p "$HY_CONF" "$HY_ENV" "$previous/" || { rm -rf -- "$previous"; exit 1; }
+    rollback_auth(){
+        trap - EXIT INT TERM
+        mv -f "$previous/config.yaml" "$HY_CONF" && mv -f "$previous/hy2.env" "$HY_ENV" || exit 14
+        if [[ $target == yes ]]; then panel_auth_cleanup || exit 14; fi
+        if [[ $attempted == yes ]]; then restart_service || exit 14; fi
+        rmdir "$previous"
+        exit 21
+    }
+    trap rollback_auth EXIT
+    trap 'exit 1' INT TERM
+    if [[ $target == yes ]]; then
+        panel_auth_install || exit 1
+        auth_pwd=''
+    else
+        # Never resurrect an old password that may have been revoked.
+        auth_pwd=$(openssl rand -hex 16) || exit 1
+    fi
+    auth_managed=$target
+    generate_config || exit 1
+    if [[ $was_active == yes ]]; then attempted=yes; restart_service || exit 1; fi
+    if [[ $target == yes ]]; then touch "$PANEL_DIR/auth.enabled" || exit 1; fi
+    trap - EXIT INT TERM
+    rm -rf -- "$previous"
+    if [[ $target == no ]]; then
+        panel_auth_cleanup || exit 1
+        green '已切回新随机密码。运行 hy2 show 获取新配置。'
+    fi
+)
+
+panel_auth_enable(){ panel_auth_switch yes; }
+panel_auth_standalone(){ panel_auth_switch no; }
+
 panel_units(){
     cat > "$HELPER_UNIT" <<EOF || return 1
 [Unit]
@@ -973,13 +1119,17 @@ EOF
 
 panel_stage(){
     local asset=hy2-panel-linux-amd64
-    if [[ $1 == install && -n ${HY2_PANEL_BIN:-} ]]; then
+    if [[ -n ${HY2_PANEL_BIN:-} ]]; then
         yellow "使用本地受信任面板文件：$HY2_PANEL_BIN"
         install -m 755 -- "$HY2_PANEL_BIN" "$2" || return 1
     else
         download_release "$2" "$PANEL_RELEASE" "$asset" "$asset.sha256" || return 1
     fi
-    runuser -u hy2-panel -- "$2" version
+    runuser -u hy2-panel -- "$2" version || return 1
+    # Do not replace a live auth provider with an older, password-only panel.
+    if [[ -e $PANEL_DIR/auth.enabled ]]; then
+        runuser -u hy2-panel -- "$2" check-auth || return 1
+    fi
 }
 
 panel_healthy(){
@@ -988,23 +1138,25 @@ panel_healthy(){
         pid=$(systemctl show -p MainPID --value "$unit") || return 1
         [[ /proc/$pid/exe -ef $PANEL_BIN ]] || return 1
     done
-    [[ -S /run/hy2-helper/control ]]
+    [[ -S /run/hy2-helper/control ]] || return 1
+    if [[ -e $PANEL_DIR/auth.enabled ]]; then panel_auth_check || return 1; fi
 }
 
 # 单独的临时 systemd 服务检查重启结果，避免更新 helper 时中断回滚操作。
 panel_activate(){
-    local previous="$1.old"
+    local previous="$1.old" units=(hy2-helper hy2-panel)
+    if [[ -e $PANEL_DIR/auth.enabled ]]; then units+=(hy2-auth.service); fi
     sleep 2
     if ! ln "$PANEL_BIN" "$previous" || ! mv -f "$1" "$PANEL_BIN"; then
         rm -f "$1" "$previous"
         return 1
     fi
-    if systemctl --no-block restart hy2-helper hy2-panel && sleep 3 && panel_healthy; then
+    if systemctl --no-block restart "${units[@]}" && sleep 3 && panel_healthy; then
         rm -f "$previous"
         return 0
     fi
     red "面板重启失败，正在回滚"
-    mv -f "$previous" "$PANEL_BIN" && systemctl --no-block restart hy2-helper hy2-panel
+    mv -f "$previous" "$PANEL_BIN" && systemctl --no-block restart "${units[@]}"
     return 1
 }
 
@@ -1077,8 +1229,8 @@ panel_install() (
             REQUIRED_PKGS+=(certbot) ;;
         *) red "无效访问方式"; exit 1 ;;
     esac
-    read_input_with_default p '面板 TCP 端口（1024–65535，19999 除外）' 8443
-    if [[ ! $p =~ ^[1-9][0-9]{3,4}$ ]] || (( p < 1024 || p > 65535 || p == 19999 )); then
+    read_input_with_default p '面板 TCP 端口（1024–65535，19998 和 19999 除外）' 8443
+    if [[ ! $p =~ ^[1-9][0-9]{3,4}$ ]] || (( p < 1024 || p > 65535 || p == 19998 || p == 19999 )); then
         red "端口无效"; exit 1
     fi
     ensure_packages || exit 1
@@ -1118,6 +1270,9 @@ panel_install() (
 panel_remove(){
     panel_installed || return 1
     if systemctl is-active --quiet hy2-panel-upgrade; then red "面板正在更新，请稍后再试"; return 1; fi
+    if [[ -e $PANEL_DIR/auth.enabled || -e $PANEL_DIR/auth.secret ]] || grep -qs '^auth_managed=yes$' "$HY_ENV"; then
+        panel_auth_standalone || { red '未能恢复独立节点认证，已中止卸载，请检查认证文件和节点配置'; return 1; }
+    fi
     if [[ -f $HY_CONF ]] && grep -Eiq '^(# hy2-panel begin|[[:space:]]*trafficStats[[:space:]]*:)' "$HY_CONF"; then
         change_stats remove || return 1
     fi
@@ -1137,7 +1292,11 @@ panel_command(){
         2|info) panel_info ;;
         3|reset) panel_installed && panel_password && systemctl restart hy2-panel && green "面板密码已重置，请重新登录" ;;
         4|update) with_config_lock panel_update ;;
+        standalone)
+            confirm '切回独立随机密码，删除所有面板设备密码并重启运行中的节点？客户端需重新导入。' || return 0
+            with_config_lock panel_auth_standalone ;;
         5|remove)
+            if [[ -e $PANEL_DIR/auth.enabled ]]; then yellow '卸载会清除设备密码，改用新随机节点密码。客户端需重新导入。'; fi
             confirm '卸载面板并清除面板密码、证书和流量历史？节点配置将保留。' || return 0
             with_config_lock panel_remove ;;
         *) usage; return 1 ;;
@@ -1161,6 +1320,7 @@ optional_panel(){
 # ============================================================================
 
 insthysteria(){
+    if [[ -e $PANEL_DIR/auth.enabled ]]; then red '重装前请先运行 hy2 panel standalone 切回独立密码模式'; return 1; fi
     if [[ -f $HY_CONF ]]; then
         confirm "重装会覆盖配置并更换证书指纹，仅升级内核请用 hy2 update。确定重装？" || return 0
         load_state >/dev/null 2>&1    # 用现有参数作为默认值
@@ -1311,6 +1471,7 @@ changeport(){
 
 changepasswd(){
     require_installed || return 1
+    if [[ $auth_managed == yes ]]; then red '请在 Web 面板的「设备密码」中更换密码'; return 1; fi
     inst_pwd || return 1
     apply_and_restart || return 1
     showconf
@@ -1371,11 +1532,14 @@ d_warn(){ echo -e "  ${YELLOW}[WARN]${PLAIN} $1"; DIAG_WARN=$((DIAG_WARN + 1)); 
 d_fail(){ echo -e "  ${RED}[FAIL]${PLAIN} $1"; DIAG_FAIL=$((DIAG_FAIL + 1)); [[ -n ${2:-} ]] && DIAG_HINTS+=("$2"); }
 d_info(){ echo -e "  ${PLAIN}[INFO]${PLAIN} $1"; }
 
-mask(){ local s="$1"; (( ${#s} <= 6 )) && { echo "******"; return; }; echo "${s:0:3}******${s: -2}"; }
-
 # 用本机 hysteria 客户端连自己，验证 鉴权 / TLS / 出站 整条链路
 diag_selftest(){
     local tmpdir sport code cpid pin
+    local auth_pwd="$auth_pwd"
+    if [[ $auth_managed == yes ]]; then
+        if ! panel_auth_check; then d_fail '本机认证服务不可用' '检查 hy2-auth.socket 和 hy2-auth.service'; return 1; fi
+        auth_pwd=$(panel_device_password export-test) || { d_warn '没有可用的设备密码，跳过自连测试' '请在面板启用至少一个设备密码'; return; }
+    fi
     if ! pin=$(cert_pin); then
         d_fail "无法读取证书 SHA256，拒绝无指纹自连" "检查证书 $CERT_PATH"
         return 1
@@ -1417,13 +1581,13 @@ EOF
         if grep -qiE 'pinSHA256|fingerprint|certificate hash' "$tmpdir/client.log"; then
             d_fail "本机自连失败：证书指纹不匹配" "检查服务加载的证书，重启服务后重新获取分享链接"
         elif grep -qi "auth" "$tmpdir/client.log"; then
-            d_fail "本机自连失败：鉴权错误" "配置文件与 hy2.env 里的密码可能不一致，用 hy2 → 4 → 2 重新设置密码"
+            d_fail "本机自连失败：鉴权错误" "检查面板的设备密码和认证服务，独立模式可用 hy2 → 4 → 2 更换密码"
         elif grep -qiE "connect|timeout|refused" "$tmpdir/client.log"; then
             d_fail "本机自连失败：无法连接 127.0.0.1:$port" "服务没有在 UDP $port 上正常监听，查看下方日志"
         else
             d_fail "本机自连失败（HTTP 状态 ${code:-无}）" "服务器自身可能无法访问外网，检查 VPS 出站网络 / DNS"
         fi
-        grep -iE "error|fatal|fail" "$tmpdir/client.log" | tail -3 | sed 's/^/         /'
+        grep -iE "error|fatal|fail" "$tmpdir/client.log" | tail -3 | redact_diagnostics | sed 's/^/         /'
     fi
     rm -rf "$tmpdir"
 }
@@ -1464,7 +1628,8 @@ diagnose(){
         diag_summary
         return
     fi
-    d_info "端口 $(port_display)$(is_range_mode && echo "（端口跳跃，间隔 ${hop_interval}s）")，SNI $hy_domain，密码 $(mask "$auth_pwd")"
+    d_info "端口 $(port_display)$(is_range_mode && echo "（端口跳跃，间隔 ${hop_interval}s）")，SNI $hy_domain"
+    if [[ $auth_managed == yes ]]; then d_info '认证方式：面板设备密码'; else d_info '认证方式：独立密码'; fi
 
     # ---- 服务 ----
     d_title "服务状态"
@@ -1638,28 +1803,36 @@ diag_summary(){
     fi
 }
 
-diag_with_report(){
+redact_diagnostics(){
+    local line stats='' callback=''
+    [[ -r $PANEL_DIR/auth.secret ]] && callback=$(<"$PANEL_DIR/auth.secret")
+    [[ -r $PANEL_DIR/stats.secret ]] && stats=$(<"$PANEL_DIR/stats.secret")
+    while IFS= read -r line || [[ -n $line ]]; do
+        [[ -n $auth_pwd ]] && line=${line//"$auth_pwd"/******}
+        [[ -n $stats ]] && line=${line//"$stats"/******}
+        [[ -n $callback ]] && line=${line//"$callback"/******}
+        printf '%s\n' "$line"
+    done | sed -E 's@(/auth/)[[:xdigit:]]{64}@\1******@g'
+}
+
+diag_with_report() (
     local report tmp
+    umask 077
     report="/root/hy2-diag-$(date +%Y%m%d-%H%M%S).txt"
-    tmp=$(mktemp)
-    diagnose 2>&1 | tee "$tmp"
+    tmp=$(mktemp) || return 1
+    trap 'rm -f -- "$tmp"' EXIT
     load_state >/dev/null 2>&1
-    sed -e 's/\x1b\[[0-9;]*m//g' "$tmp" > "$report"
+    diagnose 2>&1 | redact_diagnostics | tee "$tmp"
     {
+        sed -e 's/\x1b\[[0-9;]*m//g' "$tmp"
         echo ""
         echo "===== journalctl -u $HY_SERVICE -n 80 ====="
-        journalctl -u "$HY_SERVICE" -n 80 --no-pager 2>/dev/null
-    } >> "$report"
-    if [[ -n $auth_pwd ]]; then
-        local esc
-        esc=$(printf '%s' "$auth_pwd" | sed 's/[][\.*^$/]/\\&/g')
-        sed -i "s/${esc}/******/g" "$report"
-    fi
+        journalctl -u "$HY_SERVICE" -n 80 --no-pager 2>/dev/null | redact_diagnostics
+    } > "$report" || return 1
     chmod 600 "$report"
-    rm -f "$tmp"
     echo ""
-    green "排查报告已保存：$report（密码已打码，可直接发给别人帮忙看）"
-}
+    green "排查报告已保存：$report（分享前请检查 IP 和域名等隐私信息）"
+)
 
 diagmenu(){
     green "故障排查："
@@ -1738,7 +1911,7 @@ usage(){
   restart    重启服务
   show       显示客户端配置 / 分享链接
   update     更新 Hysteria 2 内核，保留配置与证书
-  panel      管理个人 Web 面板：install | info | reset | update | remove
+  panel      管理个人 Web 面板：install | info | reset | update | standalone | remove
 EOF
 }
 
