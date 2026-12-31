@@ -18,6 +18,11 @@ export type DeviceAction =
   | { action: 'disable' | 'resume' | 'delete'; id: string }
 export type SourceEvent = { ip: string; port: number; time: number; local: boolean; device?: string }
 export type Sources = { events: SourceEvent[]; known: string[]; now: number; truncated: boolean; skipped: number }
+export type LoginEvent = {
+  time: number; ip: string; result: 'success' | 'failed' | 'limited' | 'error'
+  browser: string; os: string; secure: boolean; count: number
+}
+export type LoginAudit = { now: number; days: number; events: LoginEvent[]; truncated: boolean; degraded: boolean }
 export type Traffic = {
   available: boolean; online: number; today: number; month: number; total: number
   serverTime?: number
@@ -27,6 +32,7 @@ export type Service = 'start' | 'stop' | 'restart' | 'backup' | 'restore' | 'upd
 type ReadAPI = {
   devices: { managed: boolean; devices: Device[] }
   sources: Sources
+  'login-audit': LoginAudit
   session: Session; status: Status; config: Config; traffic: Traffic; logs: { text: string }
   share: Record<'url' | 'official' | 'yaml' | 'json' | 'clash' | 'pinSHA256', string>
 }
@@ -76,7 +82,11 @@ async function request<T>(op: string, body?: object, signal?: AbortSignal): Prom
     window.dispatchEvent(new Event('hy2:expired'))
   }
   if (!response.ok) {
-    const reason = response.status === 429 ? '请求过于频繁，请稍后再试。' : data?.error
+    if (response.status === 401 && op === 'login') throw new ApiError('面板密码错误，请重新输入。', 401)
+    if (response.status === 401 && op === 'session') {
+      throw new ApiError('登录会话未生效，请检查浏览器是否允许 Cookie，以及反向代理是否正确转发 Cookie。', 401)
+    }
+    const reason = data?.error || (response.status === 429 ? '请求过于频繁，请稍后再试。' : '')
     throw new ApiError(reason || `请求失败（HTTP ${response.status}）`, response.status)
   }
   if (!data) throw new ApiError('未收到有效数据，请刷新后确认结果。', response.status)

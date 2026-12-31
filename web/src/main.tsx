@@ -2,10 +2,11 @@ import { createRoot } from 'react-dom/client'
 import { lazy, Suspense, useEffect, useLayoutEffect, useState, type FormEvent, type ReactNode } from 'react'
 import {
   LayoutGrid, ArrowRight, ChartNoAxesCombined, ChevronDown, FileText, KeyRound, LogOut, Monitor, Moon,
-  Radar, RefreshCw, Settings2, ShieldCheck, SlidersHorizontal, Sun,
+  Radar, RefreshCw, Settings2, SlidersHorizontal, Sun,
 } from 'lucide-react'
 import { Toaster, toast } from 'sonner'
 import { ApiError, message, post, session, useAction, useQuery, type Session } from '@/lib/api'
+import { panelConnection } from '@/lib/connection'
 import { consumeUpdate, rememberUpdate } from '@/lib/updates'
 import { Button } from '@/components/ui/button'
 import { ConfirmDialog, CopyButton, Loading, Notice, PasswordField, Spinner, type Confirmation } from '@/components/shared'
@@ -23,7 +24,11 @@ const Devices = lazy(() => import('@/devices').catch(() => ({
 const Install = lazy(() => import('@/install').catch(() => ({
   default: () => <Notice retry={() => location.reload()}>节点安装页面加载失败，请重新加载面板。</Notice>,
 })))
+const LoginAudit = lazy(() => import('@/login-audit').catch(() => ({
+  default: () => <Notice retry={() => location.reload()}>登录审计加载失败，请重新加载面板。</Notice>,
+})))
 const devicePage = { id: 'devices', name: '设备密码' }
+const auditPage = { id: 'login-audit', name: '登录审计' }
 
 const pages = [
   { id: 'overview', name: '节点概览', short: '概览', icon: LayoutGrid },
@@ -80,6 +85,7 @@ function Brand() {
 
 function Login({ onLogin, notice, themeSwitch }: { onLogin: (user: Session) => void; notice: string; themeSwitch: ReactNode }) {
   const { pending, run, error } = useAction()
+  const { exposed, icon: ConnectionIcon } = panelConnection()
   useEffect(() => {
     if (error) document.getElementById('password')?.focus()
   }, [error])
@@ -99,11 +105,15 @@ function Login({ onLogin, notice, themeSwitch }: { onLogin: (user: Session) => v
       <p className="mt-2 text-sm text-muted-foreground">登录后安装或管理 Hysteria 2 节点</p>
       <form onSubmit={login} className="mt-8 space-y-5" aria-busy={pending}>
         <input type="text" hidden name="username" autoComplete="username" value="HY2" readOnly />
+        {exposed && <div id="http-warning" className="notice">
+          <ConnectionIcon className="mt-0.5 size-4 shrink-0" />
+          <span>当前使用明文 HTTP，面板密码和登录凭证可能被截获。建议改用 HTTPS。</span>
+        </div>}
         <div className="space-y-2">
           <label htmlFor="password" className="text-sm font-medium">面板密码</label>
           <PasswordField id="password" label="面板密码" name="password" className="h-12 md:text-base" autoComplete="current-password" required
             autoFocus={window.matchMedia('(pointer: fine)').matches} placeholder="请输入面板密码" disabled={pending}
-            aria-describedby={error || notice ? 'login-message' : undefined} />
+            aria-describedby={[exposed && 'http-warning', (error || notice) && 'login-message'].filter(Boolean).join(' ') || undefined} />
         </div>
         {(error || notice) && <div id="login-message">{error ? <Notice>{error}</Notice>
           : <p role="status" className="text-sm text-primary">{notice}</p>}</div>}
@@ -124,6 +134,7 @@ function Login({ onLogin, notice, themeSwitch }: { onLogin: (user: Session) => v
 
 function currentPage() {
   if (location.hash === '#devices') return devicePage
+  if (location.hash === '#login-audit') return auditPage
   return pages.find(item => item.id === location.hash.slice(1)) ?? pages[0]
 }
 
@@ -131,7 +142,9 @@ function Console({ user, signOut, updating, themeSwitch }: {
   user: Session; signOut: (notice: string) => void; updating: (version: string) => void; themeSwitch: ReactNode
 }) {
   const [page, setPage] = useState(currentPage)
-  const navId = page.id === 'devices' ? 'sources' : page.id
+  const { exposed, label, icon: ConnectionIcon } = panelConnection()
+  const audit = page.id === 'login-audit'
+  const navId = page.id === 'devices' ? 'sources' : audit ? 'system' : page.id
   const [confirm, setConfirm] = useState<Confirmation>()
   const [entry, setEntry] = useState<'setup' | 'dashboard'>()
   const status = useQuery('status', entry === 'setup' ? 5000 : 15000)
@@ -152,7 +165,7 @@ function Console({ user, signOut, updating, themeSwitch }: {
     window.addEventListener('hashchange', navigate)
     return () => window.removeEventListener('hashchange', navigate)
   }, [])
-  useEffect(() => { document.title = `${setup ? '安装节点' : page.name} · HY2` }, [page, setup])
+  useEffect(() => { document.title = `${setup && !audit ? '安装节点' : page.name} · HY2` }, [page, setup, audit])
 
   function enterDashboard() {
     location.hash = 'overview'
@@ -188,23 +201,25 @@ function Console({ user, signOut, updating, themeSwitch }: {
       </div>
     </header>
     <main id="content" tabIndex={-1} className="workspace">
-      {setup && <Suspense fallback={<Loading error="" refresh={status.refresh} />}>
+      {setup && <div hidden={audit}><Suspense fallback={<Loading error="" refresh={status.refresh} />}>
         <Install status={status} confirm={setConfirm} finish={enterDashboard} user={user} updating={updating} />
-      </Suspense>}
+      </Suspense></div>}
       {!setup && !dashboard && <Loading error={status.error} refresh={status.refresh} />}
-      {dashboard && <>
+      {(dashboard || (setup && audit)) && <>
         {page.id !== 'overview' && <header className="workspace-header">
           <Coast lit={!!status.data?.active} />
           <h1>{page.name}</h1>
           <div className="flex items-center gap-2 text-[13px] text-muted-foreground">
-            <ShieldCheck className="size-4" />{user.secure ? 'HTTPS 连接' : '本地 HTTP'}
+            <span className={exposed ? 'inline-flex items-center gap-2 text-(--warning)' : 'inline-flex items-center gap-2'}>
+              <ConnectionIcon className="size-4" />{label === 'HTTPS' ? 'HTTPS 连接' : label}
+            </span>
             {page.id === 'system' && <Button variant="ghost" size="icon"
               aria-label="刷新节点状态" title="刷新节点状态" onClick={status.refresh} disabled={status.pending}>
               <RefreshCw className={status.pending ? 'animate-spin' : ''} />
             </Button>}
           </div>
         </header>}
-        {page.id === 'overview' && <Overview status={status} confirm={setConfirm} secure={user.secure} />}
+        {page.id === 'overview' && <Overview status={status} confirm={setConfirm} />}
         {page.id === 'traffic' && <History />}
         {navId === 'sources' && <section className="sheet source-panel">
           <nav className="source-nav" aria-label="来源与设备">
@@ -218,6 +233,9 @@ function Console({ user, signOut, updating, themeSwitch }: {
         </section>}
         {page.id === 'config' && <NodeSettings refreshStatus={status.refresh} confirm={setConfirm} pin={status.data?.pinSHA256} />}
         {page.id === 'logs' && <Logs />}
+        {navId === 'system' && <Suspense fallback={<div className="empty-chart" role="status"><Spinner />正在加载登录审计…</div>}>
+          <LoginAudit full={audit} setup={setup} />
+        </Suspense>}
         {page.id === 'system' && <System user={user} status={status} confirm={setConfirm} signOut={signOut} updating={updating} />}
       </>}
     </main>

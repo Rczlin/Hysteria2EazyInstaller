@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import {
-  Cable, Check, ChevronDown, CircleCheck, DownloadCloud, FileText, History, KeyRound,
+  Cable, Check, ChevronDown, ChevronRight, CircleCheck, DownloadCloud, FileText, History, KeyRound,
   LayoutGrid, RefreshCw, ShieldCheck, SlidersHorizontal,
 } from 'lucide-react'
 import { post, useAction } from '@/lib/api'
+import { panelConnection } from '@/lib/connection'
 import { nodeSettings, validPort } from '@/lib/fields'
 import { Coast } from '@/components/coast'
 import { Button } from '@/components/ui/button'
@@ -39,6 +40,7 @@ function ExistingFiles({ status: { data, refresh, pending }, confirm }: Operatio
 
 export default function Install({ status, confirm, finish, user, updating }: Operations & UpdateProps & { finish: () => void }) {
   const { data, error, refresh } = status
+  const { exposed } = panelConnection()
   const action = useAction()
   const [accepted, setAccepted] = useState(false)
   const [port, setPort] = useState('443')
@@ -106,7 +108,11 @@ export default function Install({ status, confirm, finish, user, updating }: Ope
       <Coast lit={ready && data.active} />
       <h1 ref={heading} tabIndex={-1}>{title}</h1>
       <p>{intro}</p>
+      <a className="mt-1 inline-flex min-h-11 items-center gap-1.5 self-start text-sm font-medium text-primary hover:underline" href="#login-audit">
+        <ShieldCheck size={17} />登录审计<ChevronRight size={15} />
+      </a>
     </header>
+    {exposed && <Notice>当前使用明文 HTTP，节点密码和分享链接可能被截获。建议改用 HTTPS。</Notice>}
     <Notice retry={refresh}>{error}</Notice>
     {blocked ? <ExistingFiles status={status} confirm={confirm} /> : <section className="sheet setup-sheet">
       <ol className="setup-path" aria-label="安装流程">

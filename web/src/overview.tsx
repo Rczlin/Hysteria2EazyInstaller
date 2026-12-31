@@ -2,10 +2,11 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import * as Menu from '@radix-ui/react-dropdown-menu'
 import {
   AlertTriangle, Box, Cable, ChevronDown, Clock3, Globe2, KeyRound, Play, Power, QrCode, RefreshCw, RotateCw,
-  ShieldCheck, Square, Stethoscope,
+  Square, Stethoscope,
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { post, useAction, useQuery, type Status } from '@/lib/api'
+import { panelConnection } from '@/lib/connection'
 import { uptime } from '@/lib/traffic'
 import { Coast } from '@/components/coast'
 import { Button } from '@/components/ui/button'
@@ -81,7 +82,8 @@ function NodeHeader({ status: { data, error, refresh, pending }, confirm, interr
   </header>
 }
 
-function NodeDetails({ data, secure }: { data?: Status; secure: boolean }) {
+function NodeDetails({ data }: { data?: Status }) {
+  const { exposed, label, icon: ConnectionIcon } = panelConnection()
   const [report, setReport] = useState<string>()
   const { error, pending, run } = useAction()
   const diagnose = useRef<HTMLButtonElement>(null)
@@ -95,7 +97,7 @@ function NodeDetails({ data, secure }: { data?: Status; secure: boolean }) {
     <div className="node-details">
       <dl>
         <div><dt><Box />内核版本</dt><dd>{data?.version || '—'}</dd></div>
-        <div><dt><ShieldCheck />面板连接</dt><dd>{secure ? 'HTTPS' : '本地 HTTP'}</dd></div>
+        <div><dt><ConnectionIcon />面板连接</dt><dd className={exposed ? 'text-(--warning)' : undefined}>{label}</dd></div>
         <div><dt><Power />开机启动</dt><dd>{!data ? '—' : data.enabled ? '已启用' : '已关闭'}</dd></div>
         <div><dt><Clock3 />启动时间</dt><dd>{data?.active && data.since ? data.since : '—'}</dd></div>
       </dl>
@@ -115,7 +117,7 @@ function NodeDetails({ data, secure }: { data?: Status; secure: boolean }) {
   </section>
 }
 
-export function Overview({ status, secure, confirm }: Operations & { secure: boolean }) {
+export function Overview({ status, confirm }: Operations) {
   const traffic = useQuery('traffic', 3000)
   const sources = useQuery('sources', 60000)
   const unrecognized = useMemo(() => sources.data && sourceGroups(sources.data, 168)
@@ -131,6 +133,6 @@ export function Overview({ status, secure, confirm }: Operations & { secure: boo
     {traffic.data ? <LiveMonitor data={traffic.data} stopped={status.data?.active === false} unrecognized={unrecognized} />
       : traffic.error && traffic.error === status.error ? null
         : <div className="sheet"><Loading error={traffic.error} refresh={traffic.refresh} /></div>}
-    <NodeDetails data={status.data} secure={secure} />
+    <NodeDetails data={status.data} />
   </div>
 }

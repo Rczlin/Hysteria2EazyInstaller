@@ -1,3 +1,5 @@
+mod access;
+mod audit;
 mod auth;
 mod devices;
 mod helper;
@@ -7,12 +9,12 @@ mod tests;
 mod traffic;
 mod updates;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use axum::{
     Json, Router,
     body::Body,
     extract::{ConnectInfo, DefaultBodyLimit, Path, State},
-    http::{HeaderMap, HeaderValue, StatusCode, Uri, header, uri::Authority},
+    http::{HeaderMap, HeaderValue, StatusCode, Uri, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::get,
@@ -36,9 +38,10 @@ const CERT: &str = "/etc/hy2-panel/panel.crt";
 const KEY: &str = "/etc/hy2-panel/panel.key";
 
 struct Panel {
+    audit: Arc<audit::Audit>,
     auth: auth::Auth,
     traffic: traffic::Traffic,
-    host: Option<String>,
+    access: access::Access,
     pin: String,
 }
 
@@ -63,69 +66,55 @@ fn internal(e: impl std::fmt::Display) -> ApiError {
     )
 }
 
-fn trusted(h: &HeaderMap, tls_host: Option<&str>) -> bool {
-    if !h.get("x-hy2").is_some_and(|v| v == "1") {
-        return false;
+// A browser must not overwrite a Secure cookie from an HTTP page. Keep
+// protocols separate when an administrator changes the listener in place.
+fn cookie_name(secure: bool) -> &'static str {
+    if secure {
+        "hy2_session"
+    } else {
+        "hy2_http_session"
     }
-    let Some(host) = h.get(header::HOST).and_then(|v| v.to_str().ok()) else {
-        return false;
-    };
-    let Ok(addr) = host.parse::<Authority>() else {
-        return false;
-    };
-    if host.contains('@') {
-        return false;
-    }
-    let name = addr.host().trim_matches(['[', ']']);
-    let scheme =
-        match tls_host {
-            // A wildcard IPv4 listener can sit behind NAT. Accept only literal
-            // addresses here. Named TLS hosts and local HTTP keep their exact rules.
-            Some("0.0.0.0") => {
-                if !addr.host().parse::<std::net::Ipv4Addr>().is_ok_and(|ip| {
-                    !ip.is_unspecified() && !ip.is_broadcast() && !ip.is_multicast()
-                }) {
-                    return false;
-                }
-                "https"
-            }
-            Some(expected) if name.eq_ignore_ascii_case(expected) => "https",
-            None if matches!(name, "127.0.0.1" | "localhost" | "::1") => "http",
-            _ => return false,
-        };
-    h.get(header::ORIGIN)
-        .is_none_or(|v| v == format!("{scheme}://{host}").as_str())
 }
 
-fn session(h: &HeaderMap) -> &str {
+fn session(h: &HeaderMap, secure: bool) -> &str {
     h.get_all(header::COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(';'))
-        .find_map(|c| c.trim().strip_prefix("hy2_session="))
+        .filter_map(|c| c.trim().split_once('='))
+        .find_map(|(name, value)| (name == cookie_name(secure)).then_some(value))
         .unwrap_or("")
 }
 
 fn cookie(token: &str, secure: bool) -> Response {
     let seconds = if token.is_empty() { 0 } else { auth::LIFETIME };
     let suffix = if secure { "; Secure" } else { "" };
-    ([(header::SET_COOKIE,format!("hy2_session={token}; Path=/api; HttpOnly; SameSite=Strict; Max-Age={seconds}{suffix}"))],Json(json!({}))).into_response()
+    let name = cookie_name(secure);
+    let value =
+        format!("{name}={token}; Path=/api; HttpOnly; SameSite=Strict; Max-Age={seconds}{suffix}");
+    ([(header::SET_COOKIE, value)], Json(json!({}))).into_response()
 }
 
 async fn read_api(
     State(p): State<Arc<Panel>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path(op): Path<String>,
     h: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    if !trusted(&h, p.host.as_deref()) || !p.auth.valid(session(&h)) {
+    let request = p.access.request(&h, peer.ip()).ok_or_else(denied)?;
+    if !p.auth.valid(session(&h, request.secure)) {
         return Err(denied());
     }
     Ok(Json(match op.as_str() {
-        "session" => json!({"version":VERSION,"secure":p.host.is_some(),"panelPin":p.pin}),
+        "session" => json!({
+            "version":VERSION,"secure":request.secure,
+            "panelPin":if request.tunneled {""} else {&p.pin},
+        }),
         "traffic" => p.traffic.snapshot(),
         "updates" => updates::check().await?,
         "devices" => devices::list(&p.traffic).await?,
         "sources" => sources::snapshot().await?,
+        "login-audit" => p.audit.snapshot().await?,
         "share" if devices::managed() => devices::share(json!({"id":"user"})).await?,
         "config" | "status" | "share" | "logs" => helper::request(&op, Value::Null).await?,
         _ => return Err(invalid("未知操作")),
@@ -139,11 +128,18 @@ async fn write_api(
     h: HeaderMap,
     payload: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Response, ApiError> {
-    if !trusted(&h, p.host.as_deref()) {
+    let Some(request) = p.access.request(&h, peer.ip()) else {
+        if op == "login" {
+            return Err(ApiError(
+                StatusCode::FORBIDDEN,
+                "面板地址或请求来源不匹配。请核对协议和域名。使用 Cloudflare Tunnel 时，请检查 hy2 panel tunnel 设置和回源请求头。",
+            ));
+        }
         return Err(denied());
-    }
+    };
     let Json(data) = payload.map_err(|_| invalid("请求格式错误，请发送不超过 8 KiB 的 JSON"))?;
-    let secure = p.host.is_some();
+    let secure = request.secure;
+    let ip = request.ip;
     let field = |k: &str| {
         data[k]
             .as_str()
@@ -152,12 +148,18 @@ async fn write_api(
     };
     if op == "login" {
         let password = field("password")?;
-        let token = tokio::spawn(async move { p.auth.login(peer.ip(), password).await })
-            .await
-            .map_err(internal)??;
+        let client = audit::Client::new(ip, &h, secure);
+        let token = tokio::spawn(async move {
+            let result = p.auth.login(ip, password).await;
+            let status = result.as_ref().err().map(|e| e.0).unwrap_or(StatusCode::OK);
+            p.audit.record(client, status).await;
+            result
+        })
+        .await
+        .map_err(internal)??;
         return Ok(cookie(&token, secure));
     }
-    let token = session(&h);
+    let token = session(&h, secure);
     if !p.auth.valid(token) {
         return Err(denied());
     }
@@ -171,7 +173,7 @@ async fn write_api(
         }
         "password" => {
             let (current, new, token) = (field("current")?, field("password")?, token.to_owned());
-            tokio::spawn(async move { p.auth.change(peer.ip(), &token, current, new).await })
+            tokio::spawn(async move { p.auth.change(ip, &token, current, new).await })
                 .await
                 .map_err(internal)??;
             Ok(cookie("", secure))
@@ -217,33 +219,22 @@ async fn headers(mut req: axum::http::Request<Body>, next: Next) -> Response {
 
 async fn serve() -> Result<()> {
     let address: SocketAddr = env::var("HY2_LISTEN")?.parse()?;
-    let (host, pin) = match env::var("HY2_TLS")?.as_str() {
-        "0" if address.ip().is_loopback() => (None, String::new()),
-        "1" => {
-            let mut reader = BufReader::new(fs::File::open(CERT)?);
-            let der = rustls_pemfile::certs(&mut reader)
-                .next()
-                .context("面板证书为空")??;
-            let mut host = env::var("HY2_HOST")?;
-            ensure!(!host.is_empty(), "缺少面板地址");
-            if env::var("HY2_IP_HOSTS").as_deref() == Ok("1") {
-                ensure!(
-                    address.ip().is_ipv4()
-                        && address.ip().is_unspecified()
-                        && host.parse::<std::net::Ipv4Addr>().is_ok(),
-                    "无效的 IPv4 监听配置"
-                );
-                host = "0.0.0.0".to_owned();
-            }
-            (Some(host), format!("{:X}", Sha256::digest(der.as_ref())))
-        }
-        _ => anyhow::bail!("非本机访问必须启用 HTTPS"),
+    let access = access::Access::from_env(address.ip())?;
+    let tls = access.tls;
+    let pin = if tls {
+        let mut reader = BufReader::new(fs::File::open(CERT)?);
+        let der = rustls_pemfile::certs(&mut reader)
+            .next()
+            .context("面板证书为空")??;
+        format!("{:X}", Sha256::digest(der.as_ref()))
+    } else {
+        String::new()
     };
-    let tls = host.is_some();
     let panel = Panel {
+        audit: audit::Audit::start(),
         auth: auth::Auth::new(auth::PASSWORD.into())?,
         traffic: traffic::start(),
-        host,
+        access,
         pin,
     };
     let app = Router::new()

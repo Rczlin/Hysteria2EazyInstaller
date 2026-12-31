@@ -872,23 +872,32 @@ panel_installed(){
 }
 
 panel_info() (
-    local HY2_LISTEN HY2_TLS HY2_HOST port_number pin
+    local HY2_LISTEN HY2_TLS HY2_HOST HY2_TUNNEL_HOST='' HY2_IP_HOSTS=0 HY2_PROTOCOL=auto port_number pin scheme=http
     panel_installed || exit 1
     # shellcheck source=/dev/null
     . "$PANEL_DIR/panel.env" || exit 1
     port_number=${HY2_LISTEN##*:}
-    echo "面板监听：$HY2_LISTEN (TCP)"
+    if [[ $HY2_TLS == 1 ]]; then scheme=https; fi
+    echo "面板监听：$HY2_LISTEN (TCP)    协议：${scheme^^}（设置：$HY2_PROTOCOL）"
+    green "面板：$scheme://$HY2_HOST:$port_number/"
+    if [[ $HY2_IP_HOSTS == 1 ]]; then
+        echo "监听全部 IPv4 网卡，可使用服务器实际可达的 IPv4 地址访问。"
+    fi
     if [[ $HY2_TLS == 1 ]]; then
-        green "面板：https://$HY2_HOST:$port_number/"
-        if [[ ${HY2_IP_HOSTS:-0} == 1 ]]; then
-            echo "监听全部 IPv4 网卡，可使用服务器实际可达的 IPv4 地址访问。"
-        fi
         pin=$(cert_pin "$PANEL_DIR/panel.crt") || { red "无法读取面板证书"; exit 1; }
         yellow "面板证书 SHA256：$pin（自签证书请先核对指纹，再登录）"
+    fi
+    if [[ $HY2_LISTEN != 127.0.0.1:* ]]; then
+        if [[ $HY2_TLS == 0 ]]; then panel_warn_http; fi
         echo "请检查防火墙及安全组 TCP $port_number，建议仅放行自己的 IP。"
     else
-        green "仅本机访问：http://127.0.0.1:$port_number/"
         echo "在电脑运行：ssh -N -L $port_number:127.0.0.1:$port_number 用户名@服务器地址"
+        if [[ -n $HY2_TUNNEL_HOST ]]; then
+            green "Cloudflare Tunnel：https://$HY2_TUNNEL_HOST/"
+            echo "cloudflared 回源 $scheme://127.0.0.1:$port_number，保留原始 Host、CF-Connecting-IP 和 X-Forwarded-Proto。"
+            if [[ $HY2_TLS == 1 ]]; then echo '请为 cloudflared 配置回源证书信任和匹配的证书名称。'; fi
+            echo '取消域名授权：hy2 panel tunnel off'
+        fi
     fi
     echo "调整面板监听：hy2 panel listen    重置面板密码：hy2 panel reset"
 )
@@ -898,7 +907,10 @@ panel_ipv4(){
     [[ $1 =~ ^$octet(\.$octet){3}$ ]]
 }
 
-# The two inputs describe the socket only. Host and TLS are derived below.
+panel_warn_http(){
+    yellow '非本机 HTTP 会明文传输管理密码和会话，请仅在受信任的网络中使用。'
+}
+
 panel_choose_listener(){
     local current=${HY2_LISTEN:-127.0.0.1:8443}
     read_input_with_default p '监听端口（TCP）' "${current##*:}" || return 1
@@ -911,7 +923,15 @@ panel_choose_listener(){
         2) listen=0.0.0.0 ;;
     esac
     panel_ipv4 "$listen" || { red '请填 1、2 或本机网卡的 IPv4 地址'; return 1; }
+    read_input_with_default protocol '面板协议（1 自动 / 2 HTTP / 3 HTTPS）' "${HY2_PROTOCOL:-auto}" || return 1
+    case ${protocol,,} in
+        1|auto) protocol=auto ;;
+        2|http) protocol=http ;;
+        3|https) protocol=https ;;
+        *) red '请填 1、2、3 或 auto、http、https'; return 1 ;;
+    esac
     if [[ $listen != 127.0.0.1 ]]; then
+        if [[ $protocol == http ]]; then panel_warn_http; fi
         yellow "请在防火墙和安全组中将 TCP $p 限制为仅允许可信来源访问。"
     fi
 }
@@ -972,7 +992,7 @@ panel_acme_name() (
     [[ -f $PANEL_HOOK && ! -L $PANEL_HOOK && -f $PANEL_DIR/panel.env ]] || exit 1
     # shellcheck source=/dev/null
     . "$PANEL_DIR/panel.env" || exit 1
-    [[ $HY2_TLS == 1 && ! $HY2_HOST =~ ^[0-9.]+$ ]] || exit 1
+    [[ ( $HY2_TLS == 1 || ${HY2_PROTOCOL:-} == http ) && ! $HY2_HOST =~ ^[0-9.]+$ ]] || exit 1
     if [[ $(sha256sum "$PANEL_HOOK") == "$legacy  $PANEL_HOOK" ]]; then
         echo hy2-panel
     elif [[ $HY2_ACME_NAME =~ ^hy2-panel(-[a-f0-9]{12})?$ ]] && cmp -s "$PANEL_HOOK" <(panel_renewal_hook); then
@@ -1028,22 +1048,32 @@ panel_prepare_listener() (
     for path in "${files[@]}"; do
         [[ ! -e $path ]] || cp -p -- "$path" "$tmp/old/" || exit 1
     done
-    if [[ $edited == yes && ${HY2_TLS:-0} == 1 ]] && ! panel_ipv4 "$HY2_HOST"; then
-        # Only edit the socket. Leave the existing certificate and hook intact.
-        [[ -s $PANEL_DIR/panel.crt && -s $PANEL_DIR/panel.key ]] || { red '原面板域名证书或密钥缺失'; exit 1; }
-        grep -q '^HY2_LISTEN=' "$PANEL_DIR/panel.env" &&
-            sed "s/^HY2_LISTEN=.*/HY2_LISTEN=$listen:$p/" "$PANEL_DIR/panel.env" > "$tmp/panel.env" || exit 1
+    if [[ $edited == yes ]]; then
+        # Keep ACME metadata and any unrelated environment settings.
+        sed -E '/^HY2_(LISTEN|PROTOCOL|TLS|HOST|IP_HOSTS|TUNNEL_HOST)=/d' \
+            "$PANEL_DIR/panel.env" > "$tmp/panel.env" || exit 1
+    fi
+    if [[ $protocol == http ]]; then tls=0; fi
+    if [[ $edited == yes && -n ${HY2_HOST:-} ]] && ! panel_ipv4 "$HY2_HOST"; then
+        # Legacy domains default to HTTPS even when only listening locally.
+        host=$HY2_HOST
+        if [[ $tls == 1 && ( ! -s $PANEL_DIR/panel.crt || ! -s $PANEL_DIR/panel.key ) ]]; then
+            red '原面板域名证书或密钥缺失'; exit 1
+        fi
     else
         host=$(panel_address) || exit 1
-        if [[ $listen == 127.0.0.1 ]]; then
-            tls=0
-        elif [[ ! -s $PANEL_DIR/panel.key || ! -s $PANEL_DIR/panel.crt ]] ||
+        if [[ $protocol == auto && $listen == 127.0.0.1 ]]; then tls=0; fi
+        if [[ $tls == 1 ]] && { [[ ! -s $PANEL_DIR/panel.key || ! -s $PANEL_DIR/panel.crt ]] ||
             ! openssl verify -trusted "$PANEL_DIR/panel.crt" -verify_ip "$host" "$PANEL_DIR/panel.crt" >/dev/null 2>&1 ||
-            ! cmp -s <(openssl x509 -in "$PANEL_DIR/panel.crt" -pubkey -noout) <(openssl pkey -in "$PANEL_DIR/panel.key" -passin pass: -pubout); then
+            ! cmp -s <(openssl x509 -in "$PANEL_DIR/panel.crt" -pubkey -noout) <(openssl pkey -in "$PANEL_DIR/panel.key" -passin pass: -pubout); }; then
             PANEL_DIR="$tmp" panel_self_signed "$host" || { red '面板自签证书生成失败'; exit 1; }
         fi
-        printf 'HY2_LISTEN=%s:%s\nHY2_TLS=%s\nHY2_HOST=%s\n' "$listen" "$p" "$tls" "$host" > "$tmp/panel.env" || exit 1
         if [[ $listen == 0.0.0.0 ]]; then echo 'HY2_IP_HOSTS=1' >> "$tmp/panel.env" || exit 1; fi
+    fi
+    printf 'HY2_LISTEN=%s:%s\nHY2_TLS=%s\nHY2_HOST=%s\nHY2_PROTOCOL=%s\n' \
+        "$listen" "$p" "$tls" "$host" "$protocol" >> "$tmp/panel.env" || exit 1
+    if [[ $listen == 127.0.0.1 && -n ${HY2_TUNNEL_HOST:-} ]]; then
+        printf 'HY2_TUNNEL_HOST=%s\n' "$HY2_TUNNEL_HOST" >> "$tmp/panel.env" || exit 1
     fi
     chown root:hy2-panel "$tmp"/panel.* && chmod 640 "$tmp"/panel.* || exit 1
     changed=yes
@@ -1058,17 +1088,44 @@ panel_prepare_listener() (
 )
 
 panel_listen() (
-    local HY2_LISTEN HY2_TLS HY2_HOST p listen
+    local HY2_LISTEN HY2_HOST HY2_TUNNEL_HOST='' HY2_PROTOCOL=auto p listen protocol
     panel_installed || exit 1
     if systemctl is-active --quiet hy2-panel-upgrade; then red '面板正在更新，请稍后再试'; exit 1; fi
     # shellcheck source=/dev/null
     . "$PANEL_DIR/panel.env" || exit 1
     echo "当前监听 $HY2_LISTEN"
     panel_choose_listener && panel_check_listener_port || exit 1
-    if [[ $listen:$p == "$HY2_LISTEN" ]]; then green '监听设置未变化'; exit 0; fi
-    echo "新监听 $listen:$p"
-    confirm '保存并重启运行中的 Web 面板？需要重新登录，节点连接不受影响。' || exit 0
+    if [[ $listen:$p == "$HY2_LISTEN" && $protocol == "$HY2_PROTOCOL" ]]; then green '监听设置未变化'; exit 0; fi
+    echo "新监听 $listen:$p，协议 $protocol。运行中的 Web 面板将重启，需要重新登录。"
+    if [[ -n $HY2_TUNNEL_HOST && $listen != 127.0.0.1 ]]; then
+        yellow '切换到非本机监听将取消 Cloudflare Tunnel 域名授权。'
+    fi
     panel_prepare_listener && panel_info
+)
+
+panel_tunnel() (
+    local LC_ALL=C HY2_LISTEN HY2_HOST HY2_TUNNEL_HOST='' HY2_PROTOCOL=auto p listen=127.0.0.1 domain
+    local label='[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?'
+    [[ $# == 1 ]] || { red '用法：hy2 panel tunnel <完整域名|off>'; exit 1; }
+    domain=${1,,}
+    if [[ $domain == off ]]; then domain=''
+    elif [[ ${#domain} -gt 253 || ! $domain =~ ^$label(\.$label)+$ || ! ${domain##*.} =~ [a-z] ]]; then
+        red '请填写完整域名，例如 panel.example.com，勿带协议、端口或路径。'; exit 1
+    fi
+    panel_installed || exit 1
+    if systemctl is-active --quiet hy2-panel-upgrade; then red '面板正在更新，请稍后再试'; exit 1; fi
+    # shellcheck source=/dev/null
+    . "$PANEL_DIR/panel.env" || exit 1
+    if [[ $HY2_LISTEN != 127.0.0.1:* ]]; then
+        red 'Cloudflare Tunnel 仅支持监听 127.0.0.1 的面板。'; exit 1
+    fi
+    if [[ $domain != "$HY2_TUNNEL_HOST" ]]; then
+        p=${HY2_LISTEN##*:}
+        HY2_TUNNEL_HOST=$domain
+        protocol=$HY2_PROTOCOL panel_prepare_listener || exit 1
+        green '域名设置已保存。'
+    fi
+    panel_info
 )
 
 panel_password(){
@@ -1382,7 +1439,7 @@ cleanup_install(){
 }
 
 panel_install() (
-    local p listen path original='' running=0 existing=no initial_password=''
+    local p listen protocol HY2_LISTEN='' HY2_TUNNEL_HOST='' HY2_PROTOCOL=auto path original='' running=0 existing=no initial_password=''
     for path in "$PANEL_BIN" "$PANEL_UNIT" "$HELPER_UNIT" "$PANEL_DATA" "$PANEL_DIR" "$PANEL_HOOK"; do
         if [[ -e $path || -L $path ]]; then
             red "已存在 $path，拒绝覆盖。若已安装请用 hy2 panel info 或 hy2 panel update"
@@ -1491,6 +1548,7 @@ panel_command(){
         log|logs) panel_installed && journalctl -u hy2-panel -u hy2-helper -n 80 --no-pager ;;
         update) with_config_lock panel_update ;;
         listen) with_config_lock panel_listen ;;
+        tunnel) with_config_lock panel_tunnel "${@:2}" ;;
         standalone)
             confirm '切回独立随机密码，删除所有面板设备密码并重启运行中的节点？客户端需重新导入。' || return 0
             with_config_lock panel_auth_standalone ;;
@@ -2180,7 +2238,8 @@ usage(){
   panel start | stop | restart | status | log     管理 Web 面板服务
   panel enable | disable                          设置面板开机自启
   panel install | info | reset | update | standalone | remove
-  panel listen    设置面板监听端口和范围
+  panel listen    设置面板监听端口、范围和 HTTP/HTTPS 协议
+  panel tunnel <完整域名|off>    设置或取消本机面板的 Cloudflare Tunnel 域名
 EOF
 }
 
@@ -2195,7 +2254,7 @@ main(){
         restart )   with_config_lock restart_service ;;
         show )      with_config_lock showconf ;;
         update )    with_config_lock update_core ;;
-        panel )     panel_command "${2:-}" ;;
+        panel )     panel_command "${@:2}" ;;
         -h|--help|help ) usage ;;
         * )         usage; exit 1 ;;
     esac

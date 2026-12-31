@@ -1,49 +1,21 @@
 use super::*;
-use axum::http::HeaderValue;
 
 #[test]
-fn reject_cross_origin_and_rebound_hosts() {
+fn switching_protocols_selects_only_the_corresponding_cookie() {
     let mut headers = HeaderMap::new();
-    headers.insert("host", HeaderValue::from_static("127.0.0.1:9443"));
-    assert!(!trusted(&headers, None));
-    headers.insert("x-hy2", HeaderValue::from_static("1"));
-    assert!(trusted(&headers, None));
-    headers.insert("origin", HeaderValue::from_static("http://example.org"));
-    assert!(!trusted(&headers, None));
-    headers.insert("host", HeaderValue::from_static("example.org"));
-    assert!(!trusted(&headers, None));
-    assert!(!trusted(&headers, Some("example.org")));
-    headers.insert("origin", HeaderValue::from_static("https://example.org"));
-    assert!(trusted(&headers, Some("example.org")));
-}
-
-#[test]
-fn wildcard_tls_accepts_ipv4_only_and_still_requires_matching_origin() {
-    let mut headers = HeaderMap::new();
-    headers.insert("x-hy2", HeaderValue::from_static("1"));
-    for host in [
-        "0.0.0.0",
-        "example.com",
-        "127.0.0.1@10.0.0.1",
-        "239.0.0.1",
-        "[::1]",
-    ] {
-        headers.insert("host", HeaderValue::from_static(host));
-        assert!(!trusted(&headers, Some("0.0.0.0")));
+    for secure in [false, true] {
+        let value = if secure { "tls" } else { "plain" };
+        let res = cookie(value, secure);
+        let set = res.headers()[header::SET_COOKIE].to_str().unwrap();
+        assert_eq!(set.contains("; Secure"), secure);
+        assert!(set.contains("; HttpOnly; SameSite=Strict"));
+        headers.append(
+            header::COOKIE,
+            set.split(';').next().unwrap().parse().unwrap(),
+        );
     }
-    headers.insert("host", HeaderValue::from_static("192.0.2.3:8443"));
-    headers.insert("origin", HeaderValue::from_static("https://192.0.2.3:8443"));
-    assert!(trusted(&headers, Some("0.0.0.0")));
-    assert!(!trusted(&headers, Some("192.0.2.2")));
-    assert!(!trusted(&headers, None));
-    for origin in [
-        "https://example.com",
-        "http://192.0.2.3:8443",
-        "https://192.0.2.3:9443",
-    ] {
-        headers.insert("origin", HeaderValue::from_static(origin));
-        assert!(!trusted(&headers, Some("0.0.0.0")));
-    }
+    assert_eq!(session(&headers, true), "tls");
+    assert_eq!(session(&headers, false), "plain");
 }
 
 #[test]
