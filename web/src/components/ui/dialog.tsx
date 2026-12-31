@@ -14,15 +14,17 @@ export function Dialog({ title, description, children, onClose, busy = false }: 
         event.preventDefault()
         if (opener instanceof HTMLElement && opener.isConnected) opener.focus()
       }}>
-        <DialogPrimitive.Title className="pr-10 text-xl font-semibold">{title}</DialogPrimitive.Title>
-        <DialogPrimitive.Description className="mt-2 mb-5 text-sm leading-relaxed text-muted-foreground">
+        <div className="dialog-heading">
+          <DialogPrimitive.Title className="text-xl font-semibold">{title}</DialogPrimitive.Title>
+          <DialogPrimitive.Close asChild>
+            <Button variant="ghost" size="icon" className="-mr-2 size-11" disabled={busy} aria-label="关闭">
+              <X className="size-5" />
+            </Button>
+          </DialogPrimitive.Close>
+        </div>
+        <DialogPrimitive.Description className="mb-5 text-sm leading-relaxed text-muted-foreground">
           {description}
         </DialogPrimitive.Description>
-        <DialogPrimitive.Close asChild>
-          <Button variant="ghost" size="icon" className="absolute top-3 right-3" disabled={busy} aria-label="关闭">
-            <X className="size-5" />
-          </Button>
-        </DialogPrimitive.Close>
         {children}
       </DialogPrimitive.Content>
     </DialogPrimitive.Portal>

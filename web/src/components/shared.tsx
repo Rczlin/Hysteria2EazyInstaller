@@ -1,4 +1,4 @@
-import { useState, type ComponentProps, type ReactNode } from 'react'
+import { useEffect, useState, type ComponentProps, type ReactNode } from 'react'
 import { AlertCircle, Check, Copy, Eye, EyeOff, LoaderCircle, RefreshCw } from 'lucide-react'
 import { toast } from 'sonner'
 import { Button } from './ui/button'
@@ -28,13 +28,28 @@ export function Loading({ error, refresh }: { error: string; refresh: () => void
   </div>
 }
 
-export function PasswordField({ label, ...props }: ComponentProps<'input'> & { label: string }) {
+export function PasswordField({ label, className, ...props }: ComponentProps<'input'> & { label: string }) {
   const [visible, setVisible] = useState(false)
+  const revealed = visible && !props.disabled
+  useEffect(() => {
+    if (!visible) return
+    if (props.disabled) {
+      setVisible(false)
+      return
+    }
+    function conceal() {
+      if (document.hidden) setVisible(false)
+    }
+    document.addEventListener('visibilitychange', conceal)
+    return () => document.removeEventListener('visibilitychange', conceal)
+  }, [props.disabled, visible])
   return <div className="relative">
-    <Input aria-label={label} className="pr-11" type={visible ? 'text' : 'password'} {...props} />
-    <Button variant="ghost" size="icon" aria-label={(visible ? '隐藏' : '显示') + label} aria-pressed={visible}
-      className="absolute top-0.5 right-0.5" onClick={() => setVisible(!visible)}>
-      {visible ? <EyeOff /> : <Eye />}
+    <Input aria-label={label} className={`pr-12 ${className ?? ''}`} type={revealed ? 'text' : 'password'}
+      autoCapitalize="none" spellCheck={false} {...props} />
+    <Button variant="ghost" size="icon" aria-label={(revealed ? '隐藏' : '显示') + label} aria-controls={props.id}
+      disabled={props.disabled} className="absolute top-1/2 right-0 size-11 -translate-y-1/2 focus-visible:outline-offset-[-4px]"
+      onClick={() => setVisible(!visible)}>
+      {revealed ? <EyeOff /> : <Eye />}
     </Button>
   </div>
 }
@@ -53,7 +68,7 @@ export function CopyButton({ value, label = '复制', primary = false }: {
       toast.error('浏览器不允许复制，请展开内容后手动复制。')
     }
   }
-  return <Button variant={primary ? 'default' : 'outline'} onClick={copy} disabled={!value}>
+  return <Button variant={primary ? 'default' : 'outline'} onClick={copy} disabled={!value} aria-live="polite">
     {copied ? <Check /> : <Copy />}{copied ? '已复制' : label}
   </Button>
 }

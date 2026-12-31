@@ -25,14 +25,14 @@ function NodeHeader({ status: { data, error, refresh }, confirm }: Operations) {
   return <header className="node-header">
     <div className="node-title">
       <h2>Hysteria 2</h2>
-      <span className={data.active ? 'state online' : 'state'}>{data.active ? '运行中' : '已停止'}</span>
+      <span role="status" className={data.active ? 'state online' : 'state'}>{data.active ? '运行中' : '已停止'}</span>
       {data.version && <span className="version">{data.version}</span>}
     </div>
     <div className="node-actions">
       <Menu.Root>
-        <Menu.Trigger asChild><Button variant="outline">服务操作<ChevronDown /></Button></Menu.Trigger>
+        <Menu.Trigger asChild><Button variant="outline">服务操作<ChevronDown aria-hidden /></Button></Menu.Trigger>
         <Menu.Portal>
-          <Menu.Content align="start" sideOffset={6} className="service-menu">
+          <Menu.Content align="start" sideOffset={6} collisionPadding={12} className="service-menu">
             {controls.map(({ key, name, icon: Icon, hint }) => <Menu.Item key={key}
               disabled={key === 'start' ? data.active : !data.active}
               onSelect={() => confirm({
@@ -48,13 +48,13 @@ function NodeHeader({ status: { data, error, refresh }, confirm }: Operations) {
           </Menu.Content>
         </Menu.Portal>
       </Menu.Root>
-      <Button onClick={() => setSharing(true)}><QrCode />分享节点</Button>
+      <Button aria-haspopup="dialog" onClick={() => setSharing(true)}><QrCode />分享节点</Button>
     </div>
     <dl className="node-meta">
-      <div><dt>UDP 端口</dt><dd>{data.port}</dd></div>
-      <div><dt>SNI</dt><dd>{data.sni}</dd></div>
+      <div><dt>UDP 端口</dt><dd>{data.port || '—'}</dd></div>
+      <div className="node-domain"><dt>SNI</dt><dd>{data.sni || '—'}</dd></div>
       <div><dt>开机启动</dt><dd>{data.enabled ? '已启用' : '已关闭'}</dd></div>
-      {data.active && data.since && <div><dt>启动时间</dt><dd>{data.since}</dd></div>}
+      {data.active && data.since && <div className="node-since"><dt>启动时间</dt><dd>{data.since}</dd></div>}
     </dl>
     {sharing && <ShareDialog close={() => setSharing(false)} />}
   </header>
@@ -89,7 +89,7 @@ function Diagnosis() {
 export function Overview(props: Operations) {
   return <>
     <div className="sheet overview">
-      <NodeHeader {...props} />
+      <div className="node-summary"><NodeHeader {...props} /></div>
       <LiveMonitor />
     </div>
     <Diagnosis />

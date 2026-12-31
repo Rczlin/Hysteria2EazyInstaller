@@ -5,13 +5,34 @@ import { Loading } from '@/components/shared'
 import { Button } from '@/components/ui/button'
 
 const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB']
-function format(bytes: number, rate = false) {
+function unitIndex(bytes: number) {
   let index = 0
-  while (bytes >= 1024 && index < units.length - 1) {
-    bytes /= 1024
-    index++
+  while (index < units.length - 1 && bytes >= 1024 ** (index + 1)) index++
+  return index
+}
+
+function quantity(bytes: number, rate = false) {
+  const index = unitIndex(bytes)
+  const value = bytes / 1024 ** index
+  const digits = value >= 100 ? 0 : value >= 10 ? 1 : 2
+  return [String(Number(value.toFixed(digits))), units[index] + (rate ? '/s' : '')] as const
+}
+
+function format(bytes: number, rate = false) {
+  return quantity(bytes, rate).join(' ')
+}
+
+// Pick one unit for the whole axis and round the interval up in that unit.
+function rateScale(peak: number) {
+  const index = unitIndex(peak)
+  const factor = 1024 ** index
+  const interval = Math.max(1, peak / 4) / factor
+  const power = 10 ** Math.floor(Math.log10(interval))
+  const step = ([1, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10].find(n => n * power >= interval) ?? 10) * power
+  return {
+    max: 4 * step * factor,
+    labels: [4, 3, 2, 1, 0].map(i => i ? Number((step * i).toFixed(2)) + ' ' + units[index] + '/s' : '0'),
   }
-  return `${Number(bytes.toFixed(bytes >= 100 ? 0 : bytes >= 10 ? 1 : 2))} ${units[index]}${rate ? '/s' : ''}`
 }
 
 const clock = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' })
@@ -20,27 +41,68 @@ const directions = [
   { key: 'up', label: '上传', icon: ArrowUpRight },
 ] as const
 
-function Plot({ points }: { points: Point[] }) {
-  const [cursor, setCursor] = useState<number>()
+type Cursor = { time: number; source: 'mouse' | 'touch' | 'keyboard' }
+
+function RateLine({ data, sample, source, reset }: {
+  data: Traffic; sample?: Point; source?: Cursor['source']; reset?: () => void
+}) {
+  return <div className="rate-line">
+    {directions.map(({ key, label, icon: Icon }) => {
+      const [value, unit] = data.available ? quantity((sample ?? data)[key], true) : ['—', '']
+      return <div key={key} className={`reading ${key}`}>
+        <span><Icon aria-hidden />{label}</span>
+        <strong>{value}</strong> <small>{unit}</small>
+      </div>
+    })}
+    <div className="sample-hint">
+      {sample ? <>
+        <strong>采样 {clock.format(sample.time * 1000)}</strong>
+        {source === 'touch' ? <button type="button" onClick={reset}>回到实时</button>
+          : <span>{source === 'keyboard' ? '按 Esc 回到实时' : '移出图表回到实时'}</span>}
+      </> : data.available ? <>
+        <span>每 3 秒刷新</span>
+        {data.live.length >= 2 && <>
+          <span className="pointer-tip">移动指针或用方向键查看</span>
+          <span className="touch-tip">点按或滑动查看采样</span>
+        </>}
+      </> : <span className="text-[var(--warning)]">采集已中断</span>}
+    </div>
+  </div>
+}
+
+function Plot({ data }: { data: Traffic }) {
+  const [cursor, setCursor] = useState<Cursor>()
+  const points = data.live
   const start = points[0].time
-  const end = points[points.length - 1].time
-  const duration = end - start
-  const index = points.findIndex(p => p.time === cursor)
+  const latest = points[points.length - 1]
+  const duration = latest.time - start
+  // Follow a sample across refreshes until it falls out of the live window.
+  const index = points.findIndex(p => p.time === cursor?.time)
   const selected = points[index]
-  const highest = points.reduce((max, p) => Math.max(max, p.down, p.up), 0)
-  const step = Math.max(1, Math.ceil(highest / 4))
+  const active = selected ?? latest
+  const scale = rateScale(points.reduce((max, p) => Math.max(max, p.down, p.up), 0))
   const x = (point: Point) => 1000 * (point.time - start) / duration
-  const y = (rate: number) => 196 - 192 * rate / (step * 4)
+  const y = (rate: number) => 200 * (1 - rate / scale.max)
   const groups: Point[][] = []
   points.forEach((point, i) => {
     if (!i || point.time - points[i - 1].time > 9) groups.push([])
     groups[groups.length - 1].push(point)
   })
 
+  function reset() { setCursor(undefined) }
   function scrub(event: PointerEvent<HTMLDivElement>) {
-    const { left, width } = event.currentTarget.getBoundingClientRect()
+    const mouse = event.pointerType === 'mouse'
+    if (!event.isPrimary || (!mouse && !event.buttons)) return
+    const surface = event.currentTarget
+    if (event.type === 'pointerdown') {
+      surface.focus({ preventScroll: true })
+      if (!mouse) surface.setPointerCapture(event.pointerId)
+    }
+    const { left, width } = surface.getBoundingClientRect()
     const time = start + duration * (event.clientX - left) / width
-    setCursor(points.reduce((near, point) => Math.abs(point.time - time) < Math.abs(near.time - time) ? point : near).time)
+    const nearest = points.reduce((a, b) => Math.abs(b.time - time) < Math.abs(a.time - time) ? b : a)
+    const source = mouse ? 'mouse' : 'touch'
+    if (cursor?.time !== nearest.time || cursor?.source !== source) setCursor({ time: nearest.time, source })
   }
   function keyboard(event: KeyboardEvent) {
     const position = selected ? index : points.length - 1
@@ -48,46 +110,53 @@ function Plot({ points }: { points: Point[] }) {
       Home: 0, End: points.length - 1, ArrowLeft: position - 1, ArrowRight: position + 1,
       ArrowDown: position - 1, ArrowUp: position + 1,
     }
-    if (event.key === 'Escape') setCursor(undefined)
+    if (event.key === 'Escape') return reset()
     if (!(event.key in keys)) return
     event.preventDefault()
-    setCursor(points[Math.max(0, Math.min(points.length - 1, keys[event.key]))].time)
+    const next = Math.max(0, Math.min(points.length - 1, keys[event.key]))
+    setCursor({ time: points[next].time, source: 'keyboard' })
   }
-  const active = selected ?? points[points.length - 1]
-  const detail = `${clock.format(active.time * 1000)}　下载 ${format(active.down, true)}　上传 ${format(active.up, true)}`
-  return <div className="plot">
-    <div className="plot-scale" aria-hidden>
-      {[4, 3, 2, 1, 0].map(i => <span key={i}>{i ? format(step * i) : '0'}</span>)}
-    </div>
-    <div className="plot-surface" tabIndex={0} role="slider" aria-label="按左右方向键查看实时速率采样"
-      aria-valuemin={start} aria-valuemax={end} aria-valuenow={active.time} aria-valuetext={detail}
-      onKeyDown={keyboard} onPointerMove={scrub} onPointerDown={scrub}
-      onBlur={() => setCursor(undefined)} onPointerLeave={() => setCursor(undefined)}>
-      <svg viewBox="0 0 1000 200" preserveAspectRatio="none" aria-hidden>
-        {[4, 52, 100, 148, 196].map(tick => <line key={tick} x1="0" x2="1000" y1={tick} y2={tick}
-          stroke="var(--border)" strokeDasharray={tick === 196 ? undefined : '4 4'} />)}
-        {directions.map(({ key }) => <g key={key} className={key}>
-          <defs><linearGradient id={`fill-${key}`} x1="0" x2="0" y1="0" y2="1">
-            <stop stopColor="currentColor" stopOpacity=".16" />
-            <stop offset="1" stopColor="currentColor" stopOpacity=".01" />
-          </linearGradient></defs>
-          {groups.map(group => {
-            const path = group.map(p => `${x(p)},${y(p[key])}`).join(' ')
-            const first = x(group[0])
-            const last = x(group[group.length - 1])
-            return <g key={group[0].time}>
-              <polygon points={`${first},196 ${path} ${last},196`} fill={`url(#fill-${key})`} />
-              <polyline points={path} fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinejoin="round" strokeLinecap="round"
-                strokeDasharray={key === 'up' && !highest ? '6 6' : undefined} vectorEffect="non-scaling-stroke" />
-              {group.length === 1 && <circle cx={first} cy={y(group[0][key])} r="2.5" fill="currentColor" />}
-            </g>
-          })}
-        </g>)}
-        {selected && <line x1={x(selected)} x2={x(selected)} y1="0" y2="200" stroke="var(--muted-foreground)" strokeDasharray="3 3" />}
-      </svg>
-      <div className="plot-times" aria-hidden>{[0, 1, 2, 3, 4].map(i =>
-        <span key={i}>{clock.format((start + i * duration / 4) * 1000)}</span>)}</div>
-      {selected && <div className="plot-tooltip">{detail}</div>}
+  const detail = `${clock.format(active.time * 1000)}，下载 ${format(active.down, true)}，上传 ${format(active.up, true)}`
+  return <div onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) reset() }}>
+    <RateLine data={data} sample={selected} source={cursor?.source} reset={reset} />
+    <p className="sr-only" id="plot-instructions">用方向键逐点查看，Home 跳到最早采样，End 跳到最新采样，Esc 回到实时。</p>
+    <div className="plot">
+      <div className="plot-scale" aria-hidden>
+        {scale.labels.map((label, i) => <span key={i} style={{ top: `${i * 25}%` }}>{label}</span>)}
+      </div>
+      <div className="plot-surface" tabIndex={0} role="slider" aria-label="实时速率采样" aria-describedby="plot-instructions"
+        aria-valuemin={1} aria-valuemax={points.length} aria-valuenow={selected ? index + 1 : points.length} aria-valuetext={detail}
+        onKeyDown={keyboard} onPointerMove={scrub} onPointerDown={scrub} onPointerCancel={reset}
+        onPointerLeave={event => { if (event.pointerType === 'mouse' && cursor?.source === 'mouse') reset() }}>
+        <svg viewBox="0 0 1000 200" preserveAspectRatio="none" aria-hidden>
+          {[0, 50, 100, 150, 200].map(tick => <line key={tick} x1="0" x2="1000" y1={tick} y2={tick}
+            stroke="var(--border)" strokeDasharray={tick === 200 ? undefined : '4 4'} vectorEffect="non-scaling-stroke" />)}
+          {directions.map(({ key }) => <g key={key} className={key}>
+            <defs><linearGradient id={`fill-${key}`} x1="0" x2="0" y1="0" y2="1">
+              <stop stopColor="currentColor" stopOpacity=".18" />
+              <stop offset="1" stopColor="currentColor" stopOpacity=".015" />
+            </linearGradient></defs>
+            {groups.map(group => {
+              const path = group.map(p => `${x(p)},${y(p[key])}`).join(' ')
+              const first = x(group[0])
+              const last = x(group[group.length - 1])
+              if (group.length === 1) return <line key={group[0].time} x1={first} x2={first} y1={y(group[0][key])} y2={y(group[0][key])}
+                stroke="currentColor" strokeWidth="5" strokeLinecap="round" vectorEffect="non-scaling-stroke" />
+              return <g key={group[0].time}>
+                <polygon points={`${first},200 ${path} ${last},200`} fill={`url(#fill-${key})`} />
+                <polyline points={path} fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinejoin="round" strokeLinecap="round"
+                  strokeDasharray={key === 'up' ? '7 5' : undefined} vectorEffect="non-scaling-stroke" />
+              </g>
+            })}
+          </g>)}
+        </svg>
+        <div className="plot-cursor" aria-hidden data-selected={!!selected} data-equal={active.down === active.up}
+          style={{ left: `${x(active) / 10}%` }}>
+          {directions.map(({ key }) => <i key={key} className={key} style={{ top: `${y(active[key]) / 2}%` }} />)}
+        </div>
+        <div className="plot-times" aria-hidden>{(duration < 4 ? [0, 4] : [0, 1, 2, 3, 4]).map(i =>
+          <span key={i} style={{ left: `${i * 25}%` }}>{clock.format((start + i * duration / 4) * 1000)}</span>)}</div>
+      </div>
     </div>
   </div>
 }
@@ -96,9 +165,12 @@ function Totals({ data }: { data: Traffic }) {
   const totals = [['今日流量', data.today], ['本月流量', data.month], ['累计流量', data.total]] as const
   return <dl className="totals">
     <div><dt><UsersRound className="size-4" />在线用户</dt><dd>{data.available ? data.online : '—'}</dd></div>
-    {totals.map(([name, bytes]) => <div key={name}>
-      <dt>{name}</dt><dd>{!data.available && !data.days.length ? '—' : format(bytes)}</dd>
-    </div>)}
+    {totals.map(([name, bytes]) => {
+      const [value, unit] = quantity(bytes)
+      return <div key={name}>
+        <dt>{name}</dt><dd>{!data.available && !data.days.length ? '—' : <>{value} <small>{unit}</small></>}</dd>
+      </div>
+    })}
   </dl>
 }
 
@@ -110,18 +182,13 @@ export function LiveMonitor() {
       <a href="#traffic" className="sub-link">查看统计<ChevronRight className="size-4" /></a>
     </div>
     {!data ? <Loading error={error} refresh={refresh} /> : <>
-      <div className="rate-line">
-        {directions.map(({ key, label, icon: Icon }) => {
-          const [value, unit] = data.available ? format(data[key], true).split(' ') : ['—', '']
-          return <div key={key} className={`reading ${key}`}>
-            <span><Icon className="size-4" />{label}</span><strong>{value}</strong><small>{unit}</small>
+      {data.available && data.live.length >= 2 && data.live[data.live.length - 1].time > data.live[0].time
+        ? <Plot data={data} /> : <>
+          <RateLine data={data} />
+          <div className="empty-chart" role="status">
+            <RadioTower className="size-7" />{data.available ? '正在等待下一次流量采样…' : '暂无实时数据，请检查节点服务和流量统计接口。'}
           </div>
-        })}
-        <div className="sample-hint">{data.available ? '每 3 秒刷新' : '采集已中断'}</div>
-      </div>
-      {data.available && data.live.length >= 2 ? <Plot points={data.live} /> : <div className="empty-chart">
-        <RadioTower className="size-7" />{data.available ? '正在等待下一次流量采样…' : '暂无实时数据，请检查节点服务和流量统计接口。'}
-      </div>}
+        </>}
       <Totals data={data} />
     </>}
   </section>

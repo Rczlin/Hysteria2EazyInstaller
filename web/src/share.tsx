@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Eye, EyeOff, LockKeyhole, QrCode } from 'lucide-react'
 import { QRCodeSVG } from 'qrcode.react'
 import { useQuery } from '@/lib/api'
@@ -12,34 +12,45 @@ const formats = [
 
 export function ShareDialog({ close }: { close: () => void }) {
   const [format, setFormat] = useState<typeof formats[number][0]>('url')
-  const [visible, setVisible] = useState(false)
-  const [qr, setQr] = useState(false)
+  const [preview, setPreview] = useState<'text' | 'qr' | null>(null)
   const { data, error, refresh } = useQuery('share')
   const canScan = format === 'url' || format === 'official'
-  return <Dialog title="分享节点" description="配置和二维码包含节点密码。仅在受信任的设备上导入。" onClose={close}>
+  const kind = canScan ? '链接' : '配置'
+  useEffect(() => {
+    function conceal() {
+      if (document.hidden) setPreview(null)
+    }
+    document.addEventListener('visibilitychange', conceal)
+    return () => document.removeEventListener('visibilitychange', conceal)
+  }, [])
+
+  return <Dialog title="分享节点" description="链接、配置和二维码都包含节点密码，请仅在受信任的设备上导入。" onClose={close}>
     {!data ? <Loading error={error} refresh={refresh} /> : <div className="space-y-4">
-      <div className="segments flex-wrap" role="group" aria-label="配置格式">
+      <div className="segments share-formats" role="group" aria-label="配置格式">
         {formats.map(([key, name]) => <button type="button" key={key} aria-pressed={key === format}
-          onClick={() => { setFormat(key); setQr(false); setVisible(false) }}>{name}</button>)}
+          onClick={() => { setFormat(key); setPreview(null) }}>{name}</button>)}
       </div>
-      {qr && canScan && <div className="space-y-1 text-center">
-        <QRCodeSVG className="mx-auto h-auto max-w-full rounded-lg" title="节点二维码" value={data[format]} size={232} marginSize={4} />
-        <p className="text-xs text-muted-foreground">二维码在浏览器内生成</p>
-      </div>}
-      {visible ? <pre className="config-preview" tabIndex={0}>{data[format]}</pre>
-        : <p className="flex items-center justify-center gap-2 rounded-lg bg-muted p-5 text-sm text-muted-foreground">
-          <LockKeyhole className="size-4" />配置内容已隐藏
-        </p>}
-      <div className="flex flex-wrap items-center gap-2">
-        <Button variant="outline" onClick={() => setVisible(!visible)}>
-          {visible ? <><EyeOff />隐藏</> : <><Eye />显示</>}
-        </Button>
-        {canScan && <Button variant="outline" onClick={() => setQr(!qr)} aria-pressed={qr}>
-          <QrCode />{qr ? '收起二维码' : '二维码'}
+      <div className="share-actions" data-scan={canScan}>
+        <CopyButton key={format} value={data[format]} primary label={'复制' + kind} />
+        {canScan && <Button variant="outline" disabled={!data[format]} aria-controls="share-preview" aria-expanded={preview === 'qr'}
+          onClick={() => setPreview(preview === 'qr' ? null : 'qr')}>
+          <QrCode />{preview === 'qr' ? '收起二维码' : '显示二维码'}
         </Button>}
-        <div className="ml-auto"><CopyButton key={format} value={data[format]} primary label={canScan ? '复制链接' : '复制配置'} /></div>
+        <Button variant="outline" disabled={!data[format]} aria-controls="share-preview" aria-expanded={preview === 'text'}
+          onClick={() => setPreview(preview === 'text' ? null : 'text')}>
+          {preview === 'text' ? <><EyeOff />隐藏{kind}</> : <><Eye />显示{kind}</>}
+        </Button>
       </div>
-      <Pin value={data.pinSHA256} />
+      <div id="share-preview">
+        {preview === 'qr' && canScan ? <figure className="share-qr">
+          <QRCodeSVG title="节点二维码" value={data[format]} size={248} marginSize={4} />
+          <figcaption>使用客户端扫码导入，二维码在浏览器内生成。</figcaption>
+        </figure> : preview === 'text' ? <pre aria-label={'节点' + kind} className="config-preview" tabIndex={0}>{data[format]}</pre>
+          : <p className="share-masked"><LockKeyhole className="size-4 shrink-0" aria-hidden />
+            {data[format] ? kind + '内容已隐藏，可直接复制。' : '当前格式暂无内容，请切换格式。'}
+          </p>}
+      </div>
+      {data.pinSHA256 && <div className="border-t pt-3"><Pin value={data.pinSHA256} /></div>}
     </div>}
   </Dialog>
 }
