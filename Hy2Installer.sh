@@ -301,7 +301,7 @@ load_state(){
 
 require_installed(){
     if ! load_state; then
-        red "未找到配置文件，请先安装 Hysteria 2"
+        red "未找到节点配置，请登录 Web 面板完成安装。运行 hy2 panel info 查看访问地址。"
         return 1
     fi
 }
@@ -432,24 +432,6 @@ inst_site(){
             return
         fi
         yellow "站点格式无效，请重新输入"
-    done
-}
-
-inst_bandwidth(){
-    local bandwidth_input
-    while true; do
-        read -rp "请输入带宽限速数值（单位 Mbps，回车不限制）: " bandwidth_input
-        if [[ -z $bandwidth_input ]]; then
-            limit_bandwidth="no"; bandwidth_value=""
-            yellow "不限制带宽"
-            return
-        fi
-        if is_positive_integer "$bandwidth_input"; then
-            limit_bandwidth="yes"; bandwidth_value=$((10#$bandwidth_input))
-            yellow "已设置带宽限速：$bandwidth_value Mbps"
-            return
-        fi
-        yellow "请输入正整数"
     done
 }
 
@@ -778,10 +760,6 @@ update_core(){
 }
 
 install_hysteria_service(){
-    if ! id "$HY_USER" &>/dev/null; then
-        useradd -r -d "$HY_HOME" -m -s /usr/sbin/nologin "$HY_USER" || return 1
-    fi
-
     # CAP_NET_ADMIN：内置端口跳跃需要写 nftables/iptables 规则
     # CAP_NET_RAW：iptables 回退路径需要
     cat > "$HY_UNIT" << EOF || return 1
@@ -808,7 +786,7 @@ LimitNOFILE=1048576
 [Install]
 WantedBy=multi-user.target
 EOF
-    systemctl daemon-reload
+    chmod 644 "$HY_UNIT" && systemctl daemon-reload
 }
 
 apply_sysctl(){
@@ -893,23 +871,227 @@ panel_installed(){
     [[ -f $PANEL_DIR/panel.env && -x $PANEL_BIN ]] || { red "请先运行 hy2 panel install"; return 1; }
 }
 
-panel_info(){
-    local HY2_LISTEN HY2_TLS HY2_HOST p pin
-    panel_installed || return 1
+panel_info() (
+    local HY2_LISTEN HY2_TLS HY2_HOST port_number pin
+    panel_installed || exit 1
     # shellcheck source=/dev/null
-    . "$PANEL_DIR/panel.env" || return 1
-    p=${HY2_LISTEN##*:}
+    . "$PANEL_DIR/panel.env" || exit 1
+    port_number=${HY2_LISTEN##*:}
+    echo "面板监听：$HY2_LISTEN (TCP)"
     if [[ $HY2_TLS == 1 ]]; then
-        pin=$(cert_pin "$PANEL_DIR/panel.crt") || { red "无法读取面板证书"; return 1; }
-        green "面板：https://$HY2_HOST:$p/"
+        green "面板：https://$HY2_HOST:$port_number/"
+        pin=$(cert_pin "$PANEL_DIR/panel.crt") || { red "无法读取面板证书"; exit 1; }
         yellow "面板证书 SHA256：$pin（自签证书请先核对指纹，再登录）"
-        echo "请检查防火墙及安全组 TCP $p，建议仅放行自己的 IP。"
+        echo "请检查防火墙及安全组 TCP $port_number，建议仅放行自己的 IP。"
     else
-        green "仅本机访问：http://127.0.0.1:$p/"
-        echo "在电脑运行：ssh -N -L $p:127.0.0.1:$p 用户名@服务器地址"
+        green "仅本机访问：http://127.0.0.1:$port_number/"
+        echo "在电脑运行：ssh -N -L $port_number:127.0.0.1:$port_number 用户名@服务器地址"
     fi
-    echo "重置面板密码：hy2 panel reset"
+    echo "调整面板监听：hy2 panel listen    重置面板密码：hy2 panel reset"
+)
+
+panel_ipv4(){
+    local octet='(0|[1-9][0-9]?|1[0-9]{2}|2[0-4][0-9]|25[0-5])'
+    [[ $1 =~ ^$octet(\.$octet){3}$ ]]
 }
+
+# Both callers keep mode, p, host, listen and tls local to their own subshell.
+panel_choose_listener(){
+    local current=1 address=0.0.0.0 name='' label='[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?' old=8443
+    if [[ -f $PANEL_DIR/panel.env ]]; then
+        old=${HY2_LISTEN##*:}
+        if [[ $HY2_TLS == 1 ]]; then
+            if panel_ipv4 "$HY2_HOST"; then current=2; else current=3; fi
+            address=${HY2_LISTEN%:*}
+        fi
+    fi
+    echo '1. 仅本机 HTTP + SSH 隧道（推荐）  2. IPv4 + 自签 HTTPS  3. 域名 + ACME HTTPS'
+    read_input_with_default mode '面板访问方式' "$current"
+    [[ $mode =~ ^[123]$ ]] || { red '无效访问方式'; return 1; }
+    read_input_with_default p '面板 TCP 端口（1024–65535，19998 和 19999 除外）' "$old"
+    if [[ ! $p =~ ^[1-9][0-9]{3,4}$ ]] || (( p < 1024 || p > 65535 || p == 19998 || p == 19999 )); then
+        red '端口无效'; return 1
+    fi
+    if [[ $mode == 1 ]]; then host=127.0.0.1; listen=127.0.0.1; tls=0; return 0; fi
+    tls=1
+    [[ $mode == "$current" ]] && name=$HY2_HOST
+    if [[ $mode == 2 ]]; then
+        read_input_with_default host '浏览器访问面板使用的 IPv4' "$name"
+        panel_ipv4 "$host" && [[ $host != 0.0.0.0 ]] || { red '访问 IPv4 无效'; return 1; }
+    else
+        read_input_with_default host '浏览器访问面板使用的域名' "$name"
+        host=${host,,}
+        if [[ ! $host =~ ^$label(\.$label)+$ || $host =~ ^[0-9.]+$ || ${#host} -gt 253 ]]; then
+            red '域名无效'; return 1
+        fi
+        REQUIRED_PKGS+=(certbot)
+    fi
+    read_input_with_default listen '绑定本机 IPv4（0.0.0.0 监听所有网卡）' "$address"
+    panel_ipv4 "$listen" || { red '绑定 IPv4 无效'; return 1; }
+    yellow "请将面板 TCP $p 限制为仅允许可信来源访问。"
+}
+
+panel_check_listener_port(){
+    local sockets pid='' line
+    if [[ $listen != 0.0.0.0 && $listen != 127.0.0.1 ]] &&
+       ! ip -o -4 addr show | awk -v ip="$listen" 'split($4,a,"/") && a[1]==ip {ok=1} END {exit !ok}'; then
+        red '请输入已配置在本机网卡上的 IPv4 地址'; return 1
+    fi
+    sockets=$(ss -Hltpn "sport = :$p") || return 1
+    [[ -n $sockets ]] || return 0
+    if [[ -f $PANEL_DIR/panel.env ]]; then pid=$(systemctl show -p MainPID --value hy2-panel) || return 1; fi
+    while IFS= read -r line; do
+        if [[ ! $pid =~ ^[1-9][0-9]*$ || $line != *"pid=$pid,"* ]]; then
+            red "面板 TCP 端口 $p 已被占用"; return 1
+        fi
+    done <<< "$sockets"
+}
+
+panel_renewal_hook(){
+    cat <<'HOOK'
+#!/bin/sh
+set -eu
+case "$RENEWED_LINEAGE" in /etc/letsencrypt/live/hy2-panel*) ;; *) exit 0 ;; esac
+grep -Fxq "HY2_ACME_NAME=${RENEWED_LINEAGE##*/}" /etc/hy2-panel/panel.env || exit 0
+exec 9>/run/hy2-config.lock
+flock -w 30 9 || exit 1
+cd /etc/hy2-panel
+grep -Fxq "HY2_ACME_NAME=${RENEWED_LINEAGE##*/}" panel.env || exit 0
+install -m 640 -g hy2-panel "$RENEWED_LINEAGE/fullchain.pem" panel.crt.new
+install -m 640 -g hy2-panel "$RENEWED_LINEAGE/privkey.pem" panel.key.new
+mv -f panel.crt.new panel.crt
+mv -f panel.key.new panel.key
+systemctl try-restart hy2-panel.service
+HOOK
+}
+
+# Retire only certificates associated with a recognized panel deploy hook.
+panel_acme_name() (
+    local HY2_ACME_NAME='' legacy=f30d60a58b55e703fcc01b3acdfcc5b40f104015547b1a7c30c28b8d7753ccf2
+    [[ -e $PANEL_HOOK || -L $PANEL_HOOK ]] || exit 0
+    [[ -f $PANEL_HOOK && ! -L $PANEL_HOOK && -f $PANEL_DIR/panel.env ]] || exit 1
+    # shellcheck source=/dev/null
+    . "$PANEL_DIR/panel.env" || exit 1
+    [[ $HY2_TLS == 1 && ! $HY2_HOST =~ ^[0-9.]+$ ]] || exit 1
+    if [[ $(sha256sum "$PANEL_HOOK") == "$legacy  $PANEL_HOOK" ]]; then
+        echo hy2-panel
+    elif [[ $HY2_ACME_NAME =~ ^hy2-panel(-[a-f0-9]{12})?$ ]] && cmp -s "$PANEL_HOOK" <(panel_renewal_hook); then
+        echo "$HY2_ACME_NAME"
+    else exit 1; fi
+)
+
+panel_drop_acme(){
+    [[ -n $1 ]] || return 0
+    certbot delete -n --cert-name "$1" || yellow "请检查 Certbot 的 $1 证书"
+}
+
+panel_cleanup_listener(){
+    local name
+    name=$(panel_acme_name) || { yellow "保留无法识别的续期脚本 $PANEL_HOOK，请手动核对"; return 0; }
+    [[ -z $name ]] || { rm -f -- "$PANEL_HOOK" && panel_drop_acme "$name"; }
+}
+
+# Stage certificates before switching a running service. A new domain gets its
+# own Certbot lineage so rollback never has to undo a renewal of the old one.
+panel_prepare_listener() (
+    local tmp old next='' live path edited=no running=no changed=no issued=no
+    local le=${PANEL_HOOK%/renewal-hooks/deploy/*} pid
+    local files=("$PANEL_DIR/panel.env" "$PANEL_DIR/panel.crt" "$PANEL_DIR/panel.key" "$PANEL_HOOK")
+    umask 077
+    old=$(panel_acme_name) || { red "续期脚本已被修改，未覆盖 $PANEL_HOOK"; exit 1; }
+    for path in "${files[@]}"; do
+        [[ ! -L $path && ( ! -e $path || -f $path ) ]] || exit 1
+    done
+    if [[ -f $PANEL_DIR/panel.env ]]; then
+        edited=yes
+        if systemctl is-active --quiet hy2-panel; then running=yes; fi
+    fi
+    tmp=$(mktemp -d "$PANEL_DIR/.listener.XXXXXX") || exit 1
+    # shellcheck disable=SC2329
+    restore_listener(){
+        trap - EXIT INT TERM
+        if [[ $changed == yes ]]; then
+            for path in "${files[@]}"; do
+                if [[ -e $tmp/old/${path##*/} ]]; then
+                    cp -p -- "$tmp/old/${path##*/}" "$path" || { red "恢复失败，原文件在 $tmp/old"; exit 1; }
+                else rm -f -- "$path" || exit 1; fi
+            done
+            if [[ $running == yes ]]; then
+                systemctl restart hy2-panel || red '原配置已恢复，面板启动失败，请检查 journalctl -u hy2-panel'
+            fi
+            red '未能应用监听设置，已恢复原配置'
+        fi
+        if [[ $issued == yes ]]; then panel_drop_acme "$next"; fi
+        rm -rf -- "$tmp"
+        exit 1
+    }
+    trap restore_listener EXIT
+    trap 'exit 1' INT TERM
+    mkdir "$tmp/old" || exit 1
+    for path in "${files[@]}"; do
+        [[ ! -e $path ]] || cp -p -- "$path" "$tmp/old/" || exit 1
+    done
+    if [[ $mode == 2 ]]; then
+        if [[ -f $PANEL_DIR/panel.key && -s $PANEL_DIR/panel.crt ]] &&
+           openssl verify -trusted "$PANEL_DIR/panel.crt" -verify_ip "$host" "$PANEL_DIR/panel.crt" >/dev/null 2>&1 &&
+           cmp -s <(openssl x509 -in "$PANEL_DIR/panel.crt" -pubkey -noout) <(openssl pkey -in "$PANEL_DIR/panel.key" -passin pass: -pubout); then
+            cp -- "$PANEL_DIR/panel.crt" "$PANEL_DIR/panel.key" "$tmp/" || exit 1
+        else
+            PANEL_DIR="$tmp" panel_self_signed "$host" || { red '面板自签证书生成失败'; exit 1; }
+        fi
+    elif [[ $mode == 3 ]]; then
+        if [[ -n $old && $host == "${HY2_HOST:-}" ]]; then
+            next=$old
+        else
+            yellow '请确认域名解析指向本机，TCP 80 可供 Certbot 验证及续期。'
+            next="hy2-panel-$(openssl rand -hex 6)" || exit 1
+            for path in "$le/live/$next" "$le/renewal/$next.conf"; do [[ ! -e $path && ! -L $path ]] || exit 1; done
+            certbot certonly --standalone --cert-name "$next" -d "$host" || exit 1
+            issued=yes
+        fi
+        live="$le/live/$next"
+        if ! cp -- "$live/fullchain.pem" "$tmp/panel.crt" || ! cp -- "$live/privkey.pem" "$tmp/panel.key" ||
+           ! openssl verify -verify_hostname "$host" -partial_chain -trusted "$tmp/panel.crt" "$tmp/panel.crt" >/dev/null ||
+           ! cmp -s <(openssl x509 -in "$tmp/panel.crt" -pubkey -noout) <(openssl pkey -in "$tmp/panel.key" -passin pass: -pubout); then
+            red '面板证书或密钥无效，请检查 Certbot 的证书及续期记录'; exit 1
+        fi
+        panel_renewal_hook > "$tmp/hook" && systemctl enable --now certbot.timer || exit 1
+    fi
+    printf 'HY2_LISTEN=%s:%s\nHY2_TLS=%s\nHY2_HOST=%s\n' "$listen" "$p" "$tls" "$host" > "$tmp/panel.env" || exit 1
+    if [[ -n $next ]]; then printf 'HY2_ACME_NAME=%s\n' "$next" >> "$tmp/panel.env" || exit 1; fi
+    chown root:hy2-panel "$tmp"/panel.* && chmod 640 "$tmp"/panel.* || exit 1
+    changed=yes
+    if [[ -n $next ]]; then
+        install -D -m 700 "$tmp/hook" "$PANEL_HOOK" || exit 1
+    elif [[ -n $old ]]; then rm -f -- "$PANEL_HOOK" || exit 1; fi
+    mv -f -- "$tmp"/panel.* "$PANEL_DIR/" || exit 1
+    if [[ $tls == 0 ]]; then rm -f -- "$PANEL_DIR/panel.crt" "$PANEL_DIR/panel.key" || exit 1; fi
+    if [[ $running == yes ]]; then
+        systemctl restart hy2-panel && sleep 2 && systemctl is-active --quiet hy2-panel || exit 1
+        pid=$(systemctl show -p MainPID --value hy2-panel) || exit 1
+        [[ $pid =~ ^[1-9][0-9]*$ && $(ss -Hltpn "sport = :$p") == *"pid=$pid,"* ]] || exit 1
+    elif [[ $edited == yes ]]; then yellow '面板原先已停止，本次只保存设置。'; fi
+    trap - EXIT INT TERM
+    rm -rf -- "$tmp"
+    if [[ $old != "$next" ]]; then panel_drop_acme "$old"; fi
+)
+
+panel_listen() (
+    local HY2_LISTEN HY2_TLS HY2_HOST mode p host listen tls
+    panel_installed || exit 1
+    if systemctl is-active --quiet hy2-panel-upgrade; then red '面板正在更新，请稍后再试'; exit 1; fi
+    # shellcheck source=/dev/null
+    . "$PANEL_DIR/panel.env" || exit 1
+    echo "当前监听 $HY2_LISTEN，访问地址 $HY2_HOST"
+    panel_choose_listener && panel_check_listener_port || exit 1
+    echo "新监听 $listen:$p，访问地址 $host"
+    if [[ -f $PANEL_HOOK && ( $mode != 3 || $host != "$HY2_HOST" ) ]]; then
+        yellow '切换成功后会清理面板原域名的 Certbot 证书和续期设置。'
+    fi
+    confirm '保存并重启运行中的 Web 面板？需要重新登录，节点连接不受影响。' || exit 0
+    ensure_packages && panel_prepare_listener || exit 1
+    panel_info
+)
 
 panel_password(){
     local password repeat generated=0
@@ -934,26 +1116,6 @@ panel_self_signed(){
         -days 365 -subj "/CN=$1" -addext "subjectAltName=IP:$1" \
         -keyout "$PANEL_DIR/panel.key" -out "$PANEL_DIR/panel.crt" 2>/dev/null &&
         openssl x509 -in "$PANEL_DIR/panel.crt" -checkip "$1" -noout >/dev/null
-}
-
-panel_acme(){
-    local lineage=/etc/letsencrypt/live/hy2-panel
-    yellow "请确认域名 A 记录指向本机，且 TCP 80 可供 Certbot 验证和续期。"
-    certbot certonly --standalone --cert-name hy2-panel -d "$1" || return 1
-    cat > "$PANEL_HOOK" <<'HOOK' || return 1
-#!/bin/sh
-set -eu
-[ "$RENEWED_LINEAGE" = /etc/letsencrypt/live/hy2-panel ] || exit 0
-cd /etc/hy2-panel
-install -m 640 -g hy2-panel "$RENEWED_LINEAGE/fullchain.pem" panel.crt.new
-install -m 640 -g hy2-panel "$RENEWED_LINEAGE/privkey.pem" panel.key.new
-mv -f panel.crt.new panel.crt
-mv -f panel.key.new panel.key
-systemctl try-restart hy2-panel.service
-HOOK
-    chmod 700 "$PANEL_HOOK" && systemctl enable --now certbot.timer &&
-        install -m 640 -g hy2-panel "$lineage/fullchain.pem" "$PANEL_DIR/panel.crt" &&
-        install -m 640 -g hy2-panel "$lineage/privkey.pem" "$PANEL_DIR/panel.key"
 }
 
 # 面板认证使用独立的 socket 单元。面板重启时 systemd 继续持有监听端口。
@@ -1017,6 +1179,15 @@ panel_auth_cleanup(){
         "$PANEL_DIR/auth.enabled" "$PANEL_DATA/devices.bin" && systemctl daemon-reload
 }
 
+panel_auth_paths_free(){
+    local path
+    for path in "$AUTH_UNIT" "$AUTH_SOCKET" "$AUTH_DROPIN" /{run,lib,usr/lib,usr/local/lib}/systemd/system/hy2-auth.{service,socket} "$PANEL_DIR/auth.secret" \
+        "$PANEL_DIR/devices.key" "$PANEL_DIR/auth.enabled" "$PANEL_DATA/devices.bin"; do
+        if [[ -e $path || -L $path ]]; then red "已有认证文件 $path，未覆盖" >&2; return 1; fi
+    done
+    return 0
+}
+
 panel_auth_switch() (
     local target=$1 previous was_active=no path leaving_auth=no attempted=no
     panel_installed && require_installed || exit 1
@@ -1027,10 +1198,7 @@ panel_auth_switch() (
     fi
     if [[ $target == yes ]]; then
         [[ $auth_managed == no ]] && is_valid_password "$auth_pwd" || exit 1
-        for path in "$AUTH_UNIT" "$AUTH_SOCKET" "$AUTH_DROPIN" /{run,lib,usr/lib,usr/local/lib}/systemd/system/hy2-auth.{service,socket} "$PANEL_DIR/auth.secret" \
-            "$PANEL_DIR/devices.key" "$PANEL_DIR/auth.enabled" "$PANEL_DATA/devices.bin"; do
-            if [[ -e $path || -L $path ]]; then red "已有认证文件 $path，未覆盖" >&2; exit 1; fi
-        done
+        panel_auth_paths_free || exit 1
     else
         [[ $auth_managed == yes ]] || exit 1
         leaving_auth=yes
@@ -1118,14 +1286,22 @@ EOF
 }
 
 panel_stage(){
-    local asset=hy2-panel-linux-amd64
+    local asset=hy2-panel-linux-amd64 version
     if [[ -n ${HY2_PANEL_BIN:-} ]]; then
         yellow "使用本地受信任面板文件：$HY2_PANEL_BIN"
         install -m 755 -- "$HY2_PANEL_BIN" "$2" || return 1
     else
         download_release "$2" "$PANEL_RELEASE" "$asset" "$asset.sha256" || return 1
     fi
-    runuser -u hy2-panel -- "$2" version || return 1
+    version=$(runuser -u hy2-panel -- "$2" version) || return 1
+    if [[ -n ${3:-} && $version != "$3" ]]; then
+        red '发布版本已变化，请重新检查更新。'; return 27
+    fi
+    # The previous UI cannot install a node on a panel-only machine.
+    if ! runuser -u hy2-panel -- "$2" installer | grep -Fx 'install_node() (' >/dev/null; then
+        red '此面板版本不支持网页安装，请等待 GitHub 完成发布再试。'; return 1
+    fi
+    echo "$version"
     # Do not replace a live auth provider with an older, password-only panel.
     if [[ -e $PANEL_DIR/auth.enabled ]]; then
         runuser -u hy2-panel -- "$2" check-auth || return 1
@@ -1144,14 +1320,20 @@ panel_healthy(){
 
 # 单独的临时 systemd 服务检查重启结果，避免更新 helper 时中断回滚操作。
 panel_activate(){
-    local previous="$1.old" units=(hy2-helper hy2-panel)
-    if [[ -e $PANEL_DIR/auth.enabled ]]; then units+=(hy2-auth.service); fi
+    local previous="$1.old" units=(hy2-helper hy2-panel) sync_cli=no
     sleep 2
+    exec 9>/run/hy2-config.lock || return 1
+    flock -w 15 9 || { rm -f -- "$1"; return 1; }
+    if [[ -e $PANEL_DIR/auth.enabled ]]; then units+=(hy2-auth.service); fi
+    if [[ -f $HY2_CMD && ! -L $HY2_CMD ]] && cmp -s "$HY2_CMD" <("$PANEL_BIN" installer); then
+        sync_cli=yes
+    fi
     if ! ln "$PANEL_BIN" "$previous" || ! mv -f "$1" "$PANEL_BIN"; then
         rm -f "$1" "$previous"
         return 1
     fi
-    if systemctl --no-block restart "${units[@]}" && sleep 3 && panel_healthy; then
+    if systemctl --no-block restart "${units[@]}" && sleep 3 && panel_healthy &&
+       { [[ $sync_cli == no ]] || install_panel_command; }; then
         rm -f "$previous"
         return 0
     fi
@@ -1160,14 +1342,35 @@ panel_activate(){
     return 1
 }
 
-panel_update(){
+install_panel_command() (
     local tmp
+    tmp=$(mktemp "$HY2_CMD.XXXXXX") || exit 1
+    trap 'rm -f -- "$tmp"' EXIT
+    "$PANEL_BIN" installer > "$tmp" && grep -Fx 'install_node() (' "$tmp" >/dev/null &&
+        bash -n "$tmp" && chown root:root "$tmp" && chmod 755 "$tmp" && mv -fT -- "$tmp" "$HY2_CMD"
+)
+
+panel_update(){
+    local tmp expected=${1:-} published rc
     panel_installed || return 1
+    if systemctl is-active --quiet hy2-panel-upgrade; then red '面板正在更新，请稍后再试'; return 15; fi
+    if [[ -z ${HY2_PANEL_BIN:-} ]]; then
+        published=$(curl -q --proto '=https' -fsS -m 15 --max-filesize 128 -H 'Cache-Control: no-cache' "$PANEL_RELEASE/SOURCE_COMMIT") || return 16
+        [[ $published =~ ^[0-9a-f]{40}$ ]] || return 16
+        if [[ -n $expected && ${published:0:12} != "$expected" ]]; then return 27; fi
+        expected=${published:0:12}
+        if [[ $expected == "$(runuser -u hy2-panel -- "$PANEL_BIN" version)" ]]; then
+            green "已是 GitHub 最新发布版 $expected"; return 0
+        fi
+    fi
     tmp=$(mktemp "$PANEL_BIN.XXXXXX") || return 1
-    if ! panel_stage update "$tmp" || ! systemd-run --quiet --collect --unit=hy2-panel-upgrade \
-        /bin/bash -c "source /usr/bin/hy2 && panel_activate \"\$1\"" hy2 "$tmp"; then
+    panel_stage update "$tmp" "$expected" || {
+        rc=$?; rm -f -- "$tmp"; [[ $rc == 27 ]] && return 27; return 16
+    }
+    if ! systemd-run --quiet --collect --unit=hy2-panel-upgrade \
+        /bin/bash -c 'source /usr/bin/hy2 && panel_activate "$1"' hy2 "$tmp"; then
         rm -f "$tmp"
-        return 1
+        return 28
     fi
     green "面板已校验，正在后台重启。稍后请重新登录；结果见 journalctl -u hy2-panel-upgrade"
 }
@@ -1178,10 +1381,8 @@ panel_cleanup(){
         rm -f "$PANEL_UNIT" "$HELPER_UNIT"
         systemctl daemon-reload
     fi
-    if [[ -f $PANEL_HOOK ]]; then
-        rm -f "$PANEL_HOOK"
-        certbot delete -n --cert-name hy2-panel || yellow "请检查 Certbot 的 hy2-panel 证书"
-    fi
+    panel_cleanup_listener
+
     rm -f "$PANEL_BIN"
     rm -rf "$PANEL_DATA" "$PANEL_DIR"
     userdel hy2-panel
@@ -1199,10 +1400,7 @@ cleanup_install(){
 }
 
 panel_install() (
-    local mode p host=127.0.0.1 listen=127.0.0.1 tls=0 path original='' running=0
-    if [[ ! -x $HY_BIN || ! -f $HY_CONF ]] || ! require_installed || ! cert_pin >/dev/null; then
-        red "请先安装 Hysteria 2 并检查自签证书"; exit 1;
-    fi
+    local mode p host=127.0.0.1 listen=127.0.0.1 tls=0 path original='' running=0 existing=no
     for path in "$PANEL_BIN" "$PANEL_UNIT" "$HELPER_UNIT" "$PANEL_DATA" "$PANEL_DIR" "$PANEL_HOOK"; do
         if [[ -e $path || -L $path ]]; then
             red "已存在 $path，拒绝覆盖。若已安装请用 hy2 panel info 或 hy2 panel update"
@@ -1212,32 +1410,16 @@ panel_install() (
     if id hy2-panel &>/dev/null || getent group hy2-panel >/dev/null; then
         red "已有同名用户或组 hy2-panel，拒绝复用"; exit 1
     fi
-    echo '1. 仅本机 HTTP + SSH 隧道（推荐）  2. 公网 IPv4 + 自签 HTTPS  3. 域名 + ACME HTTPS'
-    read_input_with_default mode '面板访问方式' 1
-    case $mode in
-        1) ;;
-        2)
-            read -rp '请输入服务器公网 IPv4: ' host || exit 1
-            listen=0.0.0.0 tls=1 ;;
-        3)
-            read -rp '请输入面板域名: ' host || exit 1
-            is_valid_domain "$host" && [[ $host == *.* && ! $host =~ ^[.0-9]+$ ]] || { red "域名无效"; exit 1; }
-            if [[ -e /etc/letsencrypt/live/hy2-panel || -e /etc/letsencrypt/renewal/hy2-panel.conf ]]; then
-                red "已有同名 ACME 证书，拒绝覆盖"; exit 1
-            fi
-            listen=0.0.0.0 tls=1
-            REQUIRED_PKGS+=(certbot) ;;
-        *) red "无效访问方式"; exit 1 ;;
-    esac
-    read_input_with_default p '面板 TCP 端口（1024–65535，19998 和 19999 除外）' 8443
-    if [[ ! $p =~ ^[1-9][0-9]{3,4}$ ]] || (( p < 1024 || p > 65535 || p == 19998 || p == 19999 )); then
-        red "端口无效"; exit 1
+    if [[ -x $HY_BIN && -f $HY_CONF ]]; then
+        require_installed && cert_pin >/dev/null && [[ $auth_managed == no ]] || {
+            red "请检查已有节点的参数、认证方式和证书"; exit 1;
+        }
+        existing=yes
     fi
-    ensure_packages || exit 1
-    if [[ -n $(ss -Hltn "sport = :$p or sport = :19999") ]]; then
-        red "面板端口 $p 或统计端口 19999 已被占用"; exit 1
-    fi
-    if [[ ${1:-} != registered ]]; then install_hy2_command || exit 1; fi
+    panel_choose_listener && ensure_packages && panel_check_listener_port || exit 1
+    if [[ -n $(ss -Hltn 'sport = :19999') ]]; then red '统计端口 19999 已被占用'; exit 1; fi
+
+    install_hy2_command || exit 1
     useradd -r -U -M -d "$PANEL_DATA" -s /usr/sbin/nologin hy2-panel || exit 1
     trap 'cleanup_install "$original" "$running"' EXIT
     trap 'exit 130' INT TERM
@@ -1246,25 +1428,25 @@ panel_install() (
     install -d -m 700 -o hy2-panel -g hy2-panel "$PANEL_DATA" || exit 1
     panel_stage install "$PANEL_BIN" || exit 1
     panel_password || exit 1
-    if [[ $mode == 2 ]]; then
-        panel_self_signed "$host" || { red "自签失败，请检查公网 IPv4"; exit 1; }
-    elif [[ $mode == 3 ]]; then
-        panel_acme "$host" || exit 1
-    fi
-    printf 'HY2_LISTEN=%s:%s\nHY2_TLS=%s\nHY2_HOST=%s\n' "$listen" "$p" "$tls" "$host" > "$PANEL_DIR/panel.env" || exit 1
+    panel_prepare_listener || exit 1
+
     openssl rand -hex 32 > "$PANEL_DIR/stats.secret" || exit 1
+    if [[ $existing == no ]]; then touch "$PANEL_DIR/node.pending" || exit 1; fi
     chown root:hy2-panel "$PANEL_DIR"/* && chmod 640 "$PANEL_DIR"/* || exit 1
     panel_units || exit 1
     if ! systemctl enable --now hy2-helper hy2-panel || ! sleep 2 || ! panel_healthy; then
         red "面板启动失败，请查看 journalctl -u hy2-panel -u hy2-helper"; exit 1
     fi
-    original=$(mktemp -d "$HY_DIR/.install.XXXXXX") || exit 1
-    ln "$HY_CONF" "$original/config" || exit 1
-    service_active && running=1
-    change_stats add || exit 1
+    if [[ $existing == yes ]]; then
+        original=$(mktemp -d "$HY_DIR/.install.XXXXXX") || exit 1
+        ln "$HY_CONF" "$original/config" || exit 1
+        service_active && running=1
+        change_stats add || exit 1
+    fi
     trap - EXIT INT TERM
-    rm -rf -- "$original"
+    [[ -z $original ]] || rm -rf -- "$original"
     panel_info
+    if [[ $existing == no ]]; then green '面板已就绪。请登录网页完成节点安装。'; fi
 )
 
 panel_remove(){
@@ -1284,14 +1466,15 @@ panel_remove(){
 panel_command(){
     local action=${1:-}
     if [[ -z $action ]]; then
-        echo '1. 安装面板  2. 查看访问地址  3. 重置密码  4. 更新面板  5. 卸载面板'
-        read -rp '请选择 [1-5]: ' action || return 1
+        echo '1. 安装面板  2. 查看访问地址  3. 重置密码  4. 更新面板  5. 卸载面板  6. 配置面板监听'
+        read -rp '请选择 [1-6]: ' action || return 1
     fi
     case "$action" in
         1|install) with_config_lock panel_install ;;
         2|info) panel_info ;;
         3|reset) panel_installed && panel_password && systemctl restart hy2-panel && green "面板密码已重置，请重新登录" ;;
         4|update) with_config_lock panel_update ;;
+        6|listen) with_config_lock panel_listen ;;
         standalone)
             confirm '切回独立随机密码，删除所有面板设备密码并重启运行中的节点？客户端需重新导入。' || return 0
             with_config_lock panel_auth_standalone ;;
@@ -1309,79 +1492,105 @@ with_config_lock() (
     "$@"
 )
 
-optional_panel(){
-    if [[ ! -f $PANEL_DIR/panel.env ]] && confirm '现在安装可选个人 Web 面板？'; then
-        panel_install registered
-    fi
+# The helper holds the configuration lock. Never convert a partial installation
+# into a new one or take ownership of another service's files or account.
+node_paths_free(){
+    local path
+    for path in "$HY_BIN" "$HY_DIR" "$HY_HOME" "$HY_UNIT" "$HY_UNIT.d" \
+        /{run,lib,usr/lib,usr/local/lib}/systemd/system/hysteria-server.service; do
+        [[ ! -e $path && ! -L $path ]] || return 1
+    done
+    panel_auth_paths_free || return 1
+    if id "$HY_USER" &>/dev/null || getent group "$HY_USER" >/dev/null || service_active; then return 1; fi
+    return 0
 }
 
-# ============================================================================
-# 安装 / 卸载
-# ============================================================================
-
-insthysteria(){
-    if [[ -e $PANEL_DIR/auth.enabled ]]; then red '重装前请先运行 hy2 panel standalone 切回独立密码模式'; return 1; fi
-    if [[ -f $HY_CONF ]]; then
-        confirm "重装会覆盖配置并更换证书指纹，仅升级内核请用 hy2 update。确定重装？" || return 0
-        load_state >/dev/null 2>&1    # 用现有参数作为默认值
+# Read only the seven fields serialized by the Rust helper. No command, URL,
+# file name or user name is supplied by the browser.
+install_node() (
+    local ports rate renew occupied staging made_user=no made_home=no made_config=no
+    local made_binary=no made_unit=no made_auth=no enabled=no rule_added=no
+    umask 077
+    panel_installed && [[ -f $PANEL_DIR/stats.secret ]] || exit 10
+    node_paths_free || exit 24
+    if systemctl is-active --quiet hy2-panel-upgrade; then exit 15; fi
+    IFS= read -r ports && IFS= read -r hop_interval && IFS= read -r hy_domain &&
+        IFS= read -r proxysite && IFS= read -r rate && IFS= read -r auth_pwd && IFS= read -r renew || exit 25
+    parse_port_config "$ports" && is_valid_domain "$hy_domain" &&
+        [[ $renew == false && $hop_interval =~ ^[1-9][0-9]{0,9}$ && $rate =~ ^[0-9]{1,10}$ ]] &&
+        (( hop_interval >= MIN_HOP_INTERVAL )) || exit 25
+    if [[ -n $proxysite ]]; then is_valid_proxysite "$proxysite" || exit 25; masq_type=proxy; fi
+    if [[ $rate != 0 ]]; then limit_bandwidth=yes; bandwidth_value=$rate; fi
+    if [[ -z $auth_pwd ]]; then auth_pwd=$(openssl rand -hex 16) || exit 25; fi
+    is_valid_password "$auth_pwd" || exit 25
+    check_node_ports(){
+        occupied=$(ss -Hltn 'sport = :19998 or sport = :19999') && [[ -z $occupied ]] || return 26
+        occupied=$(udp_port_occupants "$port" "${endport:-$port}") && [[ -z $occupied ]] || return 12
+    }
+    check_node_ports || exit $?
+    staging=$(mktemp -d "$HY_BIN.install.XXXXXX") || exit 25
+    cleanup_node_install(){
+        local rc=$? failed=no
+        trap - EXIT INT TERM
+        if [[ $enabled == yes ]]; then
+            systemctl disable --now "$HY_SERVICE" >/dev/null 2>&1 || failed=yes
+        fi
+        if [[ $rule_added == yes ]]; then ufw_remove_rule || failed=yes; fi
+        if [[ $made_auth == yes ]]; then
+            panel_auth_cleanup || failed=yes
+            rmdir "$HY_UNIT.d" 2>/dev/null || :
+        fi
+        if [[ $made_unit == yes ]]; then
+            rm -f -- "$HY_UNIT" && systemctl daemon-reload || failed=yes
+        fi
+        if [[ $made_config == yes ]]; then
+            rm -f -- "$HY_CONF" "$HY_ENV" "$HY_CONF.tmp" "$HY_ENV.tmp" "$CERT_PATH" "$KEY_PATH" || failed=yes
+            rmdir "$HY_DIR" || failed=yes
+        fi
+        if [[ $made_home == yes ]]; then rmdir "$HY_HOME" || failed=yes; fi
+        if [[ $made_user == yes ]]; then userdel "$HY_USER" || failed=yes; fi
+        if [[ $made_binary == yes ]]; then rm -f -- "$HY_BIN" || failed=yes; fi
+        rm -rf -- "$staging"
+        [[ $failed == no ]] || exit 14
+        exit "$rc"
+    }
+    trap cleanup_node_install EXIT
+    trap 'exit 25' INT TERM
+    HY_BIN="$staging/core" install_hysteria_binary || exit 16
+    node_paths_free || exit 24
+    check_node_ports || exit $?
+    ln "$staging/core" "$HY_BIN" || exit 25
+    made_binary=yes
+    useradd -r -U -M -d "$HY_HOME" -s /usr/sbin/nologin "$HY_USER" || exit 25
+    made_user=yes
+    mkdir "$HY_HOME" || exit 25
+    made_home=yes
+    chown root:"$HY_USER" "$HY_HOME" && chmod 750 "$HY_HOME" || exit 25
+    mkdir "$HY_DIR" || exit 25
+    made_config=yes
+    gen_cert || exit 25
+    made_unit=yes
+    install_hysteria_service || exit 25
+    made_auth=yes
+    panel_auth_install || exit 26
+    auth_managed=yes
+    auth_pwd=''
+    if ufw_active; then
+        local rule="$port/udp" result
+        if is_range_mode; then rule="$firstport:$endport/udp"; fi
+        result=$(LC_ALL=C ufw allow "$rule") || exit 25
+        if [[ $result != *'Skipping adding existing rule'* ]]; then ufw_rule=$rule; rule_added=yes; fi
     fi
-
-    # 1) 先收集全部输入，中途 Ctrl+C 不会留下任何改动
-    inst_cert_input
-    inst_port_config
-    inst_pwd || return 1
-    inst_site
-    inst_bandwidth
-
-    echo ""
-    green "即将安装：端口 $(port_display)，SNI $hy_domain，伪装 ${proxysite:-403 页面}，限速 ${bandwidth_value:-不限}"
-    confirm "确认开始安装？" || { yellow "已取消"; return 0; }
-
-    # 2) 再执行系统改动
-    trap 'echo ""; red "安装被中断，可能留有残留，可重新运行脚本选择『卸载』清理后再装"; exit 130' INT TERM
-
-    ensure_packages || exit 1
-    install_hysteria_binary || exit 1
-    install_hysteria_service || exit 1
-    apply_sysctl
-    gen_cert || exit 1
-    ufw_remove_rule_from_old_state
-    ufw_apply_rule
-    generate_config || exit 1
-    systemctl enable "$HY_SERVICE" >/dev/null 2>&1 || exit 1
-
-    trap - INT TERM
-
-    if ! restart_service; then
-        red "安装已完成但服务未能启动，请根据上面的日志或 hy2 diag 排查"
-        exit 1
-    fi
-
-    generate_client_config || return 1
-    if ! install_hy2_command; then
-        red "服务已安装，但注册命令失败；请从本地脚本运行菜单 6"
-        print_client_config
-        return 1
-    fi
-
-    green "======================================================================================"
-    green "               Hysteria 2 安装完成，管理命令：${YELLOW}hy2${GREEN}"
-    green "               一键排查：${YELLOW}hy2 diag${GREEN}    查看日志：${YELLOW}hy2 log${GREEN}"
-    green "======================================================================================"
-    print_client_config
-    yellow "提示：如果是云服务器，请在控制台安全组放行 UDP $(port_display)"
-    optional_panel
-}
-
-# 重装时清理旧状态里记录的 ufw 规则
-ufw_remove_rule_from_old_state(){
-    local new_rule_backup="$ufw_rule"
-    if [[ -f $HY_ENV ]]; then
-        ufw_rule=$(bash -c ". '$HY_ENV' >/dev/null 2>&1; echo \"\$ufw_rule\"")
-        ufw_remove_rule
-    fi
-    ufw_rule="$new_rule_backup"
-}
+    generate_config && cert_pin >/dev/null || exit 25
+    enabled=yes
+    systemctl enable "$HY_SERVICE" && restart_service && panel_auth_check || exit 25
+    touch "$PANEL_DIR/auth.enabled" && rm -f -- "$PANEL_DIR/node.pending" || exit 25
+    trap - EXIT INT TERM
+    rm -rf -- "$staging"
+    # Buffer tuning is optional. Keep an administrator's existing sysctl file.
+    if [[ ! -e $HY_SYSCTL && ! -L $HY_SYSCTL ]]; then apply_sysctl || :; fi
+    exit 0
+)
 
 unsthysteria(){
     confirm "确定彻底卸载 Hysteria 2 及面板（删除配置、证书、历史、服务和用户）？" || { yellow "已取消"; return 0; }
@@ -1393,7 +1602,12 @@ unsthysteria(){
     rm -f "$HY_UNIT" /etc/systemd/system/hysteria-server@.service \
           /lib/systemd/system/hysteria-server.service /lib/systemd/system/hysteria-server@.service
     systemctl daemon-reload
-    rm -rf "$HY_BIN" "$HY_DIR" "$HY_SYSCTL"
+    rmdir "$HY_UNIT.d" 2>/dev/null || :
+    rm -rf -- "$HY_BIN" "$HY_DIR"
+    if [[ -f $HY_SYSCTL && ! -L $HY_SYSCTL ]] &&
+        cmp -s "$HY_SYSCTL" <(printf 'net.core.rmem_max = %s\nnet.core.wmem_max = %s\n' "$UDP_BUF_SIZE" "$UDP_BUF_SIZE"); then
+        rm -f -- "$HY_SYSCTL"
+    fi
     if id "$HY_USER" &>/dev/null; then
         userdel -r "$HY_USER" >/dev/null 2>&1 || userdel "$HY_USER" >/dev/null 2>&1
     fi
@@ -1617,10 +1831,10 @@ diagnose(){
         v=$("$HY_BIN" version 2>/dev/null | awk '/^Version:/{print $2}')
         d_ok "Hysteria 二进制：$HY_BIN ${v:-（版本未知）}"
     else
-        d_fail "未找到 Hysteria 二进制 $HY_BIN" "重新运行脚本选择『安装』"
+        d_fail "未找到 Hysteria 二进制 $HY_BIN" "请登录面板查看节点安装状态"
     fi
-    if [[ -f $HY_CONF ]]; then d_ok "配置文件：$HY_CONF"; else d_fail "未找到配置文件 $HY_CONF" "重新运行脚本选择『安装』"; fi
-    if [[ -f $HY_UNIT ]]; then d_ok "systemd 服务文件存在"; else d_fail "未找到服务文件 $HY_UNIT" "重新运行脚本选择『安装』"; fi
+    if [[ -f $HY_CONF ]]; then d_ok "配置文件：$HY_CONF"; else d_fail "未找到配置文件 $HY_CONF" "请登录面板查看安装状态或恢复备份"; fi
+    if [[ -f $HY_UNIT ]]; then d_ok "systemd 服务文件存在"; else d_fail "未找到服务文件 $HY_UNIT" "请检查节点安装状态"; fi
     if [[ -x $HY2_CMD ]]; then d_ok "hy2 管理命令已注册"; else d_warn "hy2 管理命令未注册" "运行脚本菜单 6 注册 hy2 命令"; fi
 
     if ! load_state >/dev/null 2>&1; then
@@ -1669,7 +1883,7 @@ diagnose(){
             d_fail "服务用户 $HY_USER 无法读取配置或私钥（权限问题）" "运行任意一项『修改配置』会自动修复权限，或重新安装"
         fi
     else
-        d_fail "服务用户 $HY_USER 不存在" "重新运行脚本选择『安装』"
+        d_fail "服务用户 $HY_USER 不存在" "请检查节点安装状态"
     fi
     if [[ -f $HY_CONF ]] && (( $(stat -c '%a' "$HY_CONF") % 10 != 0 )); then
         d_warn "配置文件对所有用户可读（含明文密码）" "执行 chmod 640 $HY_CONF"
@@ -1855,7 +2069,7 @@ diagmenu(){
 
 status_line(){
     if [[ ! -x $HY_BIN ]]; then
-        echo -e " 状态：${YELLOW}未安装${PLAIN}"
+        echo -e " 节点：${YELLOW}未安装${PLAIN}（登录 Web 面板完成安装）"
     elif service_active; then
         echo -e " 状态：${GREEN}运行中${PLAIN}"
     else
@@ -1870,7 +2084,7 @@ menu(){
     echo "#############################################################"
     status_line
     echo ""
-    echo -e " ${GREEN}1.${PLAIN} ${GREEN}安装 Hysteria 2${PLAIN}"
+    echo -e " ${GREEN}1.${PLAIN} ${GREEN}安装或打开 Web 面板（在网页中安装节点）${PLAIN}"
     echo -e " ${RED}2.${PLAIN} ${RED}卸载 Hysteria 2${PLAIN}"
     echo " ------------------------------------------------------------"
     echo -e " 3. 关闭、开启、重启 Hysteria 2"
@@ -1879,14 +2093,15 @@ menu(){
     echo -e " 6. 单独注册 hy2 命令（强制覆盖）"
     echo -e " 7. 单独卸载 hy2 命令"
     echo -e " ${YELLOW}8. 故障排查 / 查看日志${PLAIN}"
-    echo -e " 9. 个人 Web 面板（安装、查看、重置密码、更新、卸载）"
+    echo -e " 9. 管理 Web 面板（访问地址、密码、监听、更新、卸载）"
     echo -e " 10. 更新 Hysteria 2 内核（保留配置和证书）"
+    echo -e " 11. 配置面板监听地址和端口"
     echo " ------------------------------------------------------------"
     echo -e " 0. 退出脚本"
     echo ""
-    read -rp "请输入选项 [0-10]: " menuInput
+    read -rp "请输入选项 [0-11]: " menuInput
     case $menuInput in
-        1 ) with_config_lock insthysteria ;;
+        1 ) if [[ -f $PANEL_DIR/panel.env ]]; then panel_info; else with_config_lock panel_install; fi ;;
         2 ) with_config_lock unsthysteria ;;
         3 ) with_config_lock hysteriaswitch ;;
         4 ) with_config_lock changeconf ;;
@@ -1896,6 +2111,7 @@ menu(){
         8 ) diagmenu ;;
         9 ) panel_command ;;
         10 ) with_config_lock update_core ;;
+        11 ) panel_command listen ;;
         0 ) exit 0 ;;
         * ) exit 1 ;;
     esac
@@ -1911,7 +2127,8 @@ usage(){
   restart    重启服务
   show       显示客户端配置 / 分享链接
   update     更新 Hysteria 2 内核，保留配置与证书
-  panel      管理个人 Web 面板：install | info | reset | update | standalone | remove
+  panel      管理个人 Web 面板：install | info | listen | reset | update | standalone | remove
+  panel listen    设置面板访问方式、监听地址与 TCP 端口
 EOF
 }
 
@@ -1919,7 +2136,9 @@ main(){
     check_root
     check_os
     case "${1:-}" in
-        "" )        menu ;;
+        "" )
+            if [[ -f $PANEL_DIR/panel.env || $0 -ef $HY2_CMD ]]; then menu
+            else with_config_lock panel_install; fi ;;
         diag )      diag_with_report ;;
         log|logs )  journalctl -u "$HY_SERVICE" -f ;;
         status )    systemctl status "$HY_SERVICE" --no-pager ;;

@@ -6,6 +6,7 @@ import {
 } from 'lucide-react'
 import { Toaster, toast } from 'sonner'
 import { ApiError, message, post, session, useAction, useQuery, type Session } from '@/lib/api'
+import { consumeUpdate, rememberUpdate } from '@/lib/updates'
 import { Button } from '@/components/ui/button'
 import { ConfirmDialog, CopyButton, Loading, Notice, PasswordField, Spinner, type Confirmation } from '@/components/shared'
 import { Coast } from '@/components/coast'
@@ -18,6 +19,9 @@ import './style.css'
 
 const Devices = lazy(() => import('@/devices').catch(() => ({
   default: () => <Notice retry={() => location.reload()}>设备管理页面加载失败，请重新加载面板。</Notice>,
+})))
+const Install = lazy(() => import('@/install').catch(() => ({
+  default: () => <Notice retry={() => location.reload()}>节点安装页面加载失败，请重新加载面板。</Notice>,
 })))
 const devicePage = { id: 'devices', name: '设备密码' }
 
@@ -92,7 +96,7 @@ function Login({ onLogin, notice, themeSwitch }: { onLogin: (user: Session) => v
     <header className="login-top"><Brand />{themeSwitch}</header>
     <main className="login-form">
       <h1>欢迎回来</h1>
-      <p className="mt-2 text-sm text-muted-foreground">登录后查看节点状态和流量</p>
+      <p className="mt-2 text-sm text-muted-foreground">登录后安装或管理 Hysteria 2 节点</p>
       <form onSubmit={login} className="mt-8 space-y-5" aria-busy={pending}>
         <input type="text" hidden name="username" autoComplete="username" value="HY2" readOnly />
         <div className="space-y-2">
@@ -124,12 +128,21 @@ function currentPage() {
 }
 
 function Console({ user, signOut, updating, themeSwitch }: {
-  user: Session; signOut: (notice: string) => void; updating: () => void; themeSwitch: ReactNode
+  user: Session; signOut: (notice: string) => void; updating: (version: string) => void; themeSwitch: ReactNode
 }) {
   const [page, setPage] = useState(currentPage)
   const navId = page.id === 'devices' ? 'sources' : page.id
   const [confirm, setConfirm] = useState<Confirmation>()
-  const status = useQuery('status', 15000)
+  const [entry, setEntry] = useState<'setup' | 'dashboard'>()
+  const status = useQuery('status', entry === 'setup' ? 5000 : 15000)
+  // Only an explicit missing-node status enters setup. Stay there through a
+  // transient network error and until the user has finished importing the link.
+  const setup = status.data?.installed === false || entry === 'setup'
+  const dashboard = !setup && (!!status.data || entry === 'dashboard')
+  useEffect(() => {
+    if (status.data?.installed === false) setEntry('setup')
+    else if (status.data && !entry) setEntry('dashboard')
+  }, [status.data, entry])
   useEffect(() => {
     const navigate = () => {
       setPage(currentPage())
@@ -139,7 +152,15 @@ function Console({ user, signOut, updating, themeSwitch }: {
     window.addEventListener('hashchange', navigate)
     return () => window.removeEventListener('hashchange', navigate)
   }, [])
-  useEffect(() => { document.title = `${page.name} · HY2` }, [page])
+  useEffect(() => { document.title = `${setup ? '安装节点' : page.name} · HY2` }, [page, setup])
+
+  function enterDashboard() {
+    location.hash = 'overview'
+    setPage(pages[0])
+    setEntry('dashboard')
+    window.scrollTo(0, 0)
+    document.getElementById('content')?.focus({ preventScroll: true })
+  }
 
   function logout() {
     setConfirm({
@@ -153,11 +174,11 @@ function Console({ user, signOut, updating, themeSwitch }: {
     <header className="topbar">
       <div className="topbar-inner">
         <Brand />
-        <nav aria-label="主导航">
+        {dashboard && <nav aria-label="主导航">
           {pages.map(({ id, name, short, icon: Icon }) => <a key={id} href={`#${id}`} aria-label={name} aria-current={navId === id ? 'page' : undefined}>
             <Icon size={18} /><span className="nav-full">{name}</span><span className="nav-short">{short}</span>
           </a>)}
-        </nav>
+        </nav>}
         <div className="topbar-end">
           {themeSwitch}
           <Button variant="ghost" size="icon" onClick={logout} title="退出登录" aria-label="退出登录">
@@ -167,35 +188,72 @@ function Console({ user, signOut, updating, themeSwitch }: {
       </div>
     </header>
     <main id="content" tabIndex={-1} className="workspace">
-      {page.id !== 'overview' && <header className="workspace-header">
-        <Coast lit={!!status.data?.active} />
-        <h1>{page.name}</h1>
-        <div className="flex items-center gap-2 text-[13px] text-muted-foreground">
-          <ShieldCheck className="size-4" />{user.secure ? 'HTTPS 连接' : '本地 HTTP'}
-          {page.id === 'system' && <Button variant="ghost" size="icon"
-            aria-label="刷新节点状态" title="刷新节点状态" onClick={status.refresh} disabled={status.pending}>
-            <RefreshCw className={status.pending ? 'animate-spin' : ''} />
-          </Button>}
-        </div>
-      </header>}
-      {page.id === 'overview' && <Overview status={status} confirm={setConfirm} secure={user.secure} />}
-      {page.id === 'traffic' && <History />}
-      {navId === 'sources' && <section className="sheet source-panel">
-        <nav className="source-nav" aria-label="来源与设备">
-          <a href="#sources" aria-current={page.id === 'sources' ? 'page' : undefined}><Radar />来源记录</a>
-          <a href="#devices" aria-current={page.id === 'devices' ? 'page' : undefined}><KeyRound />设备密码</a>
-        </nav>
-        {page.id === 'sources' ? <SourceHistory />
-          : <Suspense fallback={<div className="empty-chart" role="status"><Spinner />正在加载…</div>}>
-            <Devices refreshStatus={status.refresh} />
-          </Suspense>}
-      </section>}
-      {page.id === 'config' && <NodeSettings refreshStatus={status.refresh} confirm={setConfirm} pin={status.data?.pinSHA256} />}
-      {page.id === 'logs' && <Logs />}
-      {page.id === 'system' && <System user={user} status={status} confirm={setConfirm} signOut={signOut} updating={updating} />}
+      {setup && <Suspense fallback={<Loading error="" refresh={status.refresh} />}>
+        <Install status={status} confirm={setConfirm} finish={enterDashboard} user={user} updating={updating} />
+      </Suspense>}
+      {!setup && !dashboard && <Loading error={status.error} refresh={status.refresh} />}
+      {dashboard && <>
+        {page.id !== 'overview' && <header className="workspace-header">
+          <Coast lit={!!status.data?.active} />
+          <h1>{page.name}</h1>
+          <div className="flex items-center gap-2 text-[13px] text-muted-foreground">
+            <ShieldCheck className="size-4" />{user.secure ? 'HTTPS 连接' : '本地 HTTP'}
+            {page.id === 'system' && <Button variant="ghost" size="icon"
+              aria-label="刷新节点状态" title="刷新节点状态" onClick={status.refresh} disabled={status.pending}>
+              <RefreshCw className={status.pending ? 'animate-spin' : ''} />
+            </Button>}
+          </div>
+        </header>}
+        {page.id === 'overview' && <Overview status={status} confirm={setConfirm} secure={user.secure} />}
+        {page.id === 'traffic' && <History />}
+        {navId === 'sources' && <section className="sheet source-panel">
+          <nav className="source-nav" aria-label="来源与设备">
+            <a href="#sources" aria-current={page.id === 'sources' ? 'page' : undefined}><Radar />来源记录</a>
+            <a href="#devices" aria-current={page.id === 'devices' ? 'page' : undefined}><KeyRound />设备密码</a>
+          </nav>
+          {page.id === 'sources' ? <SourceHistory />
+            : <Suspense fallback={<div className="empty-chart" role="status"><Spinner />正在加载…</div>}>
+              <Devices refreshStatus={status.refresh} />
+            </Suspense>}
+        </section>}
+        {page.id === 'config' && <NodeSettings refreshStatus={status.refresh} confirm={setConfirm} pin={status.data?.pinSHA256} />}
+        {page.id === 'logs' && <Logs />}
+        {page.id === 'system' && <System user={user} status={status} confirm={setConfirm} signOut={signOut} updating={updating} />}
+      </>}
     </main>
     {confirm && <ConfirmDialog confirmation={confirm} close={() => setConfirm(undefined)} />}
   </div>
+}
+
+function Reconnecting({ version }: { version: string }) {
+  const [retry, setRetry] = useState(false)
+  useEffect(() => {
+    const controller = new AbortController()
+    const start = Date.now()
+    let timer = window.setTimeout(check, 5000)
+    async function check() {
+      // Wait for the server switch before reloading, or we could reconnect
+      // to the old version in the brief interval before its restart.
+      let ready = false
+      try {
+        ready = (await session(controller.signal)).version === version
+      } catch (e) {
+        ready = e instanceof ApiError && e.status === 401
+      }
+      if (controller.signal.aborted) return
+      if (ready) location.reload()
+      else if (Date.now() - start > 30000) setRetry(true)
+      else timer = window.setTimeout(check, 2000)
+    }
+    return () => { controller.abort(); window.clearTimeout(timer) }
+  }, [version])
+  return <main className="login-screen"><Coast lit={false} /><div className="login-form space-y-5">
+    <Brand /><h1>重新连接面板</h1>
+    <p className="text-muted-foreground">正在更新至 {version}，面板重启后将自动刷新。重新登录后会核对版本。</p>
+    {retry ? <><Notice>暂时无法确认更新结果，请重新加载后检查面板版本。</Notice>
+      <Button onClick={() => location.reload()}><RefreshCw />重新加载</Button></>
+      : <div role="status" className="flex items-center gap-2 text-sm text-primary"><Spinner />等待面板重启…</div>}
+  </div></main>
 }
 
 function App() {
@@ -205,7 +263,17 @@ function App() {
   const [notice, setNotice] = useState('')
   const [failure, setFailure] = useState('')
   const [boot, setBoot] = useState(0)
-  const [restarting, setRestarting] = useState(false)
+  const [restarting, setRestarting] = useState('')
+  function updating(version: string) {
+    rememberUpdate(version)
+    setRestarting(version)
+  }
+  useEffect(() => {
+    if (!user) return
+    const target = consumeUpdate()
+    if (target === user.version) toast.success('面板已更新至 ' + target, { duration: 8000 })
+    else if (target) toast.warning('面板仍运行 ' + user.version + '，未切换到 ' + target + '。请稍后重新检查更新。', { duration: Infinity })
+  }, [user])
   function signOut(text: string) {
     toast.dismiss()
     document.title = 'HY2 个人面板'
@@ -228,12 +296,9 @@ function App() {
   }, [boot])
 
   return <>
-    {restarting ? <main className="login-screen"><Coast lit={false} /><div className="login-form space-y-5">
-      <Brand /><h1>重新连接面板</h1>
-      <p className="text-muted-foreground">更新过程中面板会重启。请稍后重新加载并登录，核对面板版本。</p>
-      <Button onClick={() => location.reload()}><RefreshCw />重新加载</Button>
-    </div></main> : user === undefined ? <main className="login-screen"><Loading error={failure} refresh={() => setBoot(boot + 1)} /></main>
-      : user ? <Console user={user} signOut={signOut} updating={() => setRestarting(true)} themeSwitch={themeSwitch} />
+    {restarting ? <Reconnecting version={restarting} />
+      : user === undefined ? <main className="login-screen"><Loading error={failure} refresh={() => setBoot(boot + 1)} /></main>
+      : user ? <Console user={user} signOut={signOut} updating={updating} themeSwitch={themeSwitch} />
         : <Login onLogin={setUser} notice={notice} themeSwitch={themeSwitch} />}
     <Toaster theme={appearance.theme} position="bottom-center" containerAriaLabel="操作提示"
       offset={{ bottom: 'var(--toast-bottom, 20px)' }} mobileOffset={{ bottom: 'var(--toast-bottom, 20px)' }}

@@ -2,7 +2,7 @@ import { useState, type FormEvent } from 'react'
 import { Cable, ChevronRight, KeyRound, Save, ShieldAlert, ShieldCheck } from 'lucide-react'
 import { toast } from 'sonner'
 import { post, useQuery, type Config } from '@/lib/api'
-import { validDomain, validMasquerade, validNodePassword, validPort } from '@/lib/fields'
+import { nodeSettings } from '@/lib/fields'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Loading, PasswordField, Pin, type Confirmation } from '@/components/shared'
@@ -32,26 +32,14 @@ function NodeForm({ initial, confirm, saved }: {
   function apply(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     const form = event.currentTarget
-    const input = new FormData(form)
-    const value = (name: string) => String(input.get(name) ?? '')
-    const body = {
-      port: port.trim().replace('~', '-'), hop: range ? Number(value('hop')) : initial.hop,
-      sni: sni.trim(), masquerade: value('masquerade').trim().replace(/^https?:\/\//i, '').replace(/\/$/, ''),
-      password: initial.managed ? '' : value('password'), bandwidth: Number(value('bandwidth')), reissue,
-    }
-    const invalid = (name: string, text: string) => {
-      setError({ field: name, text })
-      const element = form.elements.namedItem(name)
+    const result = nodeSettings(new FormData(form), initial.hop, reissue)
+    if ('error' in result) {
+      setError(result.error)
+      const element = form.elements.namedItem(result.error.field)
       if (element instanceof HTMLInputElement) element.focus()
+      return
     }
-    if (!validPort(body.port)) return invalid('port', '请输入 1–65535 的端口或从小到大的端口范围。')
-    if (!Number.isSafeInteger(body.hop) || body.hop < 5) return invalid('hop', '跳跃间隔至少为 5 秒，请输入整数。')
-    if (!validDomain(body.sni)) return invalid('sni', '请输入有效的 SNI 域名，不含协议和路径。')
-    if (!validMasquerade(body.masquerade)) return invalid('masquerade', '请输入有效的伪装站点，如 www.example.org 或 www.example.org/path。')
-    if (body.password && !validNodePassword(body.password)) {
-      return invalid('password', '节点密码应为 8–128 位，仅支持英文字母、数字和 ._~@+=-')
-    }
-    if (!Number.isSafeInteger(body.bandwidth) || body.bandwidth < 0) return invalid('bandwidth', '带宽限制应为非负整数。')
+    const { body } = result
     setError(undefined)
     const edits = [
       body.port !== initial.port && 'UDP 端口', body.hop !== initial.hop && '跳跃间隔',

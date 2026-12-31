@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useState } from 'react'
+import type { Updates } from './updates'
 
 export type Session = { version: string; secure: boolean; panelPin: string }
 export type Status = {
+  installed?: boolean; installing?: boolean; installBlocked?: boolean
   active: boolean; enabled: boolean; since: string; version: string; serverTime?: number
   port: string; sni: string; pinSHA256: string; backup: boolean
 }
@@ -21,19 +23,21 @@ export type Traffic = {
   serverTime?: number
   live: Point[]; days: (Rates & { date: string })[]
 } & Rates
-export type Service = 'start' | 'stop' | 'restart' | 'backup' | 'restore' | 'update-core' | 'update-panel'
+export type Service = 'start' | 'stop' | 'restart' | 'backup' | 'restore' | 'update-core'
 type ReadAPI = {
   devices: { managed: boolean; devices: Device[] }
   sources: Sources
   session: Session; status: Status; config: Config; traffic: Traffic; logs: { text: string }
   share: Record<'url' | 'official' | 'yaml' | 'json' | 'clash' | 'pinSHA256', string>
 }
+type NodeInput = Omit<Config, 'managed'> & { password: string; reissue: boolean }
 type WriteAPI = {
+  install: NodeInput
   device: DeviceAction
   source: { ip: string; known: boolean }
   login: { password: string }; logout: Record<string, never>; password: { current: string; password: string }
-  config: Omit<Config, 'managed'> & { password: string; reissue: boolean }
-  service: { action: Service }; diagnose: Record<string, never>
+  config: NodeInput
+  service: { action: Service } | { action: 'update-panel'; version: string }; diagnose: Record<string, never>
 }
 
 export class ApiError extends Error {
@@ -47,7 +51,9 @@ export class ApiError extends Error {
 async function request<T>(op: string, body?: object, signal?: AbortSignal): Promise<T> {
   const controller = new AbortController()
   const abort = () => controller.abort()
-  const deadline = window.setTimeout(abort, op === 'service' ? 400_000 : body ? 180_000 : op === 'share' ? 50_000 : 15_000)
+  const duration = op === 'service' || op === 'install' ? 400_000 : body ? 180_000
+    : op === 'share' ? 50_000 : op === 'updates' ? 40_000 : 15_000
+  const deadline = window.setTimeout(abort, duration)
   signal?.addEventListener('abort', abort)
   let response: Response
   let data
@@ -88,6 +94,10 @@ export function post<K extends keyof WriteAPI>(op: K, body: WriteAPI[K]) {
 
 export function session(signal?: AbortSignal) {
   return request<Session>('session', undefined, signal)
+}
+
+export function checkUpdates() {
+  return request<Updates>('updates')
 }
 
 export function message(error: unknown) {

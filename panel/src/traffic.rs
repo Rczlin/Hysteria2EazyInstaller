@@ -606,6 +606,10 @@ async fn collect(shared: Weak<RwLock<State>>) {
         let Some(state) = shared.upgrade() else {
             return;
         };
+        // A fresh panel can be running long before the first node exists.
+        if Path::new("/etc/hy2-panel/node.pending").exists() {
+            continue;
+        }
         // systemd exposes a unique, unprivileged invocation ID for each activation.
         // On older systems without it we still detect decreasing counters.
         let invocation =

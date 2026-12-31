@@ -5,6 +5,7 @@ mod sources;
 #[cfg(test)]
 mod tests;
 mod traffic;
+mod updates;
 
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -111,6 +112,7 @@ async fn read_api(
     Ok(Json(match op.as_str() {
         "session" => json!({"version":VERSION,"secure":p.host.is_some(),"panelPin":p.pin}),
         "traffic" => p.traffic.snapshot(),
+        "updates" => updates::check().await?,
         "devices" => devices::list(&p.traffic).await?,
         "sources" => sources::snapshot().await?,
         "share" if devices::managed() => devices::share(json!({"id":"user"})).await?,
@@ -163,7 +165,7 @@ async fn write_api(
                 .map_err(internal)??;
             Ok(cookie("", secure))
         }
-        "config" | "service" | "diagnose" if data.is_object() => {
+        "config" | "install" | "service" | "diagnose" if data.is_object() => {
             Ok(Json(helper::request(&op, data).await?).into_response())
         }
         _ => Err(invalid("未知操作或请求格式错误")),

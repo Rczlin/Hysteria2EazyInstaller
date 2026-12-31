@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { Archive, ArrowDownToLine, ArrowUpCircle, Box, History, KeyRound, LogsIcon, Pause, Play, RefreshCw, Search } from 'lucide-react'
 import { toast } from 'sonner'
-import { post, useAction, useQuery, type Session } from '@/lib/api'
+import { post, useAction, useQuery } from '@/lib/api'
+import { PanelUpdates, type UpdateProps } from '@/updates'
 import { validPanelPassword } from '@/lib/fields'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -71,7 +72,7 @@ export function Logs() {
   </section>
 }
 
-type SystemProps = Operations & { user: Session; signOut: (notice: string) => void; updating: () => void }
+type SystemProps = Operations & UpdateProps & { signOut: (notice: string) => void }
 
 function PasswordForm({ signOut }: Pick<SystemProps, 'signOut'>) {
   const { pending, error, run } = useAction()
@@ -104,7 +105,6 @@ function PasswordForm({ signOut }: Pick<SystemProps, 'signOut'>) {
 
 export function System({ user, status: { data, error, refresh }, confirm, signOut, updating }: SystemProps) {
   const actions = {
-    'update-panel': ['更新面板', '更新后面板会重启，请重新加载页面并登录。'],
     'update-core': ['更新内核', '将下载并安装最新的 Hysteria 2 内核，已有连接可能短暂中断。'],
     backup: ['备份配置', '创建当前节点配置的备份，已有备份将被覆盖。面板认证的设备密码单独保存。'],
     restore: ['恢复备份', '当前配置将被替换，服务将重启。面板认证的设备密码不会回滚。恢复后请核对端口、密码和证书指纹。'],
@@ -115,21 +115,15 @@ export function System({ user, status: { data, error, refresh }, confirm, signOu
       title: `${title}？`, action: title, description, danger: action === 'restore',
       submit: async () => {
         await post('service', { action })
-        if (action === 'update-panel') updating()
-        else {
-          refresh()
-          toast.success(`${title}完成`)
-        }
+        refresh()
+        toast.success(`${title}完成`)
       }
     })
   }
   return <div className="system-settings">
     <section className="sheet service-sheet">
       <h2><Box />版本与更新</h2>
-      <div className="setting-row">
-        <div><h3>HY2 个人面板</h3><p className="hint">{user.version}</p></div>
-        <Button variant="outline" onClick={() => perform('update-panel')}><ArrowUpCircle />更新面板</Button>
-      </div>
+      <PanelUpdates user={user} confirm={confirm} updating={updating} />
       <div className="setting-row">
         <div><h3>Hysteria 2 内核</h3><p className="hint">{data?.version || '版本未知'}</p></div>
         <Button variant="outline" onClick={() => perform('update-core')}><ArrowUpCircle />更新内核</Button>

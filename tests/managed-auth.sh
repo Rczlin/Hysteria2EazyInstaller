@@ -159,9 +159,9 @@ check_managed
 )
 (
     HY2_PANEL_BIN=$PANEL_BIN
-    runuser(){ [[ $5 == version ]]; }
+    runuser(){ if [[ $5 == installer ]]; then echo 'install_node() ('; else [[ $5 == version ]]; fi; }
     if panel_stage update "$work/staged" >/dev/null; then fail 'accepted an upgrade without check-auth'; fi
-    runuser(){ [[ $5 == version || $5 == check-auth ]]; }
+    runuser(){ if [[ $5 == installer ]]; then echo 'install_node() ('; else [[ $5 == version || $5 == check-auth ]]; fi; }
     panel_stage update "$work/staged" >/dev/null
     cmp "$PANEL_BIN" "$work/staged"
 )

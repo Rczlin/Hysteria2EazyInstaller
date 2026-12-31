@@ -21,6 +21,7 @@ fn reject_cross_origin_and_rebound_hosts() {
 fn reject_injected_or_ambiguous_settings() {
     let mut settings = json!({"port":"30000-40000","hop":5,"sni":"node.example.com","bandwidth":0,"masquerade":"","password":"","reissue":false});
     assert!(helper::validate("config", &settings).is_ok());
+    assert!(helper::validate("install", &settings).is_ok());
     for (key, bad) in [
         ("port", json!("65536")),
         ("port", json!("30000-20000")),
@@ -32,9 +33,42 @@ fn reject_injected_or_ambiguous_settings() {
         let old = settings[key].take();
         settings[key] = bad;
         assert!(helper::validate("config", &settings).is_err());
+        assert!(helper::validate("install", &settings).is_err());
         settings[key] = old;
     }
     assert!(helper::validate("service", &json!({"action":"restart nginx"})).is_err());
+    assert!(helper::validate("service", &json!({"action":"install"})).is_err());
+    assert!(helper::validate("install", &Value::Null).is_err());
+    settings["reissue"] = json!(true);
+    assert!(helper::validate("install", &settings).is_err());
+    settings["reissue"] = json!(false);
+    settings["binary"] = json!("/tmp/untrusted");
+    assert!(helper::validate("install", &settings).is_err());
+}
+
+#[test]
+fn upgrades_require_a_specific_release_and_never_accept_download_locations() {
+    let command = |version: &str| json!({"action":"update-panel", "version":version});
+    let target = if VERSION == "0123456789ab" {
+        "fedcba987654"
+    } else {
+        "0123456789ab"
+    };
+    assert!(helper::validate("service", &command(target)).is_ok());
+    for version in [
+        VERSION,
+        "",
+        "0123456789AB",
+        "aabbccddee0\n",
+        "0000000000000",
+    ] {
+        assert!(helper::validate("service", &command(version)).is_err());
+    }
+    let mut injected = command(target);
+    injected["url"] = json!("https://example.org/panel");
+    assert!(helper::validate("service", &injected).is_err());
+    assert!(helper::validate("service", &json!({"action":"update-panel"})).is_err());
+    assert!(helper::validate("sync-cli", &Value::Null).is_err());
 }
 
 #[tokio::test]

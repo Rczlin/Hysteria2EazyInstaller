@@ -37,7 +37,7 @@ export function ShareDialog({ close, deviceId }: { close: () => void; deviceId?:
 
 // Remount when switching credentials so neither the old QR nor a late response
 // can appear under the new device's name.
-function ShareContent({ id }: { id?: string }) {
+export function ShareContent({ id }: { id?: string }) {
   const [format, setFormat] = useState<typeof formats[number][0]>('url')
   const [preview, setPreview] = useState<'text' | 'qr' | null>(null)
   const { data, error, refresh } = useShare(id)
