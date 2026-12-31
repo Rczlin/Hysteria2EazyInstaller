@@ -1,0 +1,956 @@
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::path::Path;
+use std::sync::{Arc, RwLock, Weak};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, ensure};
+use chrono::{DateTime, Datelike, NaiveDate, Utc};
+use reqwest::header::{AUTHORIZATION, HeaderValue};
+use reqwest::{Client, StatusCode};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+
+const SECRET_PATH: &str = "/etc/hy2-panel/stats.secret";
+const DATABASE_PATH: &str = "/var/lib/hy2-panel/traffic.db";
+const TRAFFIC_URL: &str = "http://127.0.0.1:19999/traffic";
+const ONLINE_URL: &str = "http://127.0.0.1:19999/online";
+const SAMPLE_INTERVAL: Duration = Duration::from_secs(3);
+const SAVE_INTERVAL: Duration = Duration::from_secs(30);
+const STALE_AFTER: Duration = Duration::from_secs(12);
+const LIVE_SECONDS: i64 = 360;
+const LIVE_POINTS: usize = 120;
+const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+
+/// A cheap, clonable handle. Snapshots never perform network or database I/O.
+#[derive(Clone)]
+pub struct Traffic {
+    state: Arc<RwLock<State>>,
+}
+
+/// Call once from inside the panel's Tokio runtime.
+pub fn start() -> Traffic {
+    let traffic = Traffic {
+        state: Arc::new(RwLock::new(State::default())),
+    };
+    tokio::spawn(collect(Arc::downgrade(&traffic.state)));
+    traffic
+}
+
+impl Traffic {
+    pub fn snapshot(&self) -> Value {
+        self.state
+            .read()
+            .expect("traffic state lock poisoned")
+            .snapshot(Utc::now(), Instant::now())
+    }
+}
+
+// Hysteria's traffic logger is already client-relative: tx is upload and rx is
+// download, unlike the server bandwidth configuration's tx/rx convention.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+struct Counters {
+    tx: u64,
+    rx: u64,
+}
+
+#[derive(Default)]
+struct Day {
+    up: u64,
+    down: u64,
+    dirty: bool,
+}
+
+#[derive(Serialize)]
+struct LivePoint {
+    time: i64,
+    up: f64,
+    down: f64,
+}
+
+#[derive(Default)]
+struct State {
+    baseline: Option<HashMap<String, Counters>>,
+    invocation: Option<String>,
+    last_sample: Option<Instant>,
+    rates: Option<(f64, f64)>,
+    online: u64,
+    days: BTreeMap<NaiveDate, Day>,
+    total: u64,
+    live: VecDeque<LivePoint>,
+    dirty: bool,
+    storage_failed: bool,
+}
+
+impl State {
+    fn set_invocation(&mut self, id: Option<String>) {
+        let Some(id) = id else { return };
+        if self.invocation.as_ref() == Some(&id) {
+            return;
+        }
+        if self.invocation.is_some() {
+            // Both new counters can already exceed the previous values at the first poll.
+            self.baseline = Some(HashMap::new());
+            self.last_sample = None;
+        }
+        self.invocation = Some(id);
+        self.dirty = true;
+    }
+
+    fn observe(
+        &mut self,
+        now: DateTime<Utc>,
+        tick: Instant,
+        counters: HashMap<String, Counters>,
+        online: u64,
+    ) {
+        let mut up = 0_u64;
+        let mut down = 0_u64;
+        let mut changed = self.baseline.is_none();
+        if let Some(previous) = &self.baseline {
+            changed = previous.len() != counters.len();
+            for (id, current) in &counters {
+                let old = previous.get(id);
+                changed |= old != Some(current);
+                let (tx, rx) = match old {
+                    Some(old) if current.tx >= old.tx && current.rx >= old.rx => {
+                        (current.tx - old.tx, current.rx - old.rx)
+                    }
+                    // Either decreasing counter marks a new counter epoch. A
+                    // newly appearing ID also starts at zero, not at its first
+                    // observed value, once monitoring has a baseline.
+                    _ => (current.tx, current.rx),
+                };
+                up = up.saturating_add(tx);
+                down = down.saturating_add(rx);
+            }
+        }
+        self.dirty |= changed;
+        self.baseline = Some(counters);
+
+        // A counter delta has no per-byte timestamps. Attribute it to the UTC
+        // date on which it was observed; do not invent a split across midnight
+        // or replay pre-monitoring traffic as today's usage.
+        if up != 0 || down != 0 {
+            let day = self.days.entry(now.date_naive()).or_default();
+            day.up = day.up.saturating_add(up);
+            day.down = day.down.saturating_add(down);
+            day.dirty = true;
+            self.total = self.total.saturating_add(up).saturating_add(down);
+        }
+
+        self.rates = self
+            .last_sample
+            .and_then(|last| tick.checked_duration_since(last))
+            .filter(|elapsed| !elapsed.is_zero() && *elapsed <= STALE_AFTER)
+            .map(|elapsed| {
+                let seconds = elapsed.as_secs_f64();
+                (up as f64 / seconds, down as f64 / seconds)
+            });
+        if let Some((up, down)) = self.rates {
+            let time = now.timestamp();
+            // A backwards wall-clock correction must not make the plot loop.
+            if self.live.back().is_some_and(|point| point.time >= time) {
+                self.live.clear();
+            }
+            while self.live.len() >= LIVE_POINTS
+                || self
+                    .live
+                    .front()
+                    .is_some_and(|point| point.time < time - LIVE_SECONDS)
+            {
+                self.live.pop_front();
+            }
+            self.live.push_back(LivePoint { time, up, down });
+        }
+        self.last_sample = Some(tick);
+        self.online = online;
+    }
+
+    fn unavailable(&mut self) {
+        // Preserve counters and history for recovery, but never average an
+        // outage into a supposedly current rate or append invented zero points.
+        self.last_sample = None;
+        self.rates = None;
+        self.online = 0;
+    }
+
+    fn snapshot(&self, now: DateTime<Utc>, tick: Instant) -> Value {
+        let available = !self.storage_failed
+            && self.rates.is_some()
+            && self
+                .last_sample
+                .and_then(|last| tick.checked_duration_since(last))
+                .is_some_and(|age| age <= STALE_AFTER);
+        let (up, down) = if available {
+            self.rates.unwrap()
+        } else {
+            (0.0, 0.0)
+        };
+        let date = now.date_naive();
+        let today = self
+            .days
+            .get(&date)
+            .map_or(0, |day| day.up.saturating_add(day.down));
+        let month_start = date.with_day(1).expect("valid UTC month");
+        let month = self
+            .days
+            .range(month_start..=date)
+            .fold(0_u64, |sum, (_, day)| {
+                sum.saturating_add(day.up).saturating_add(day.down)
+            });
+        let days: Vec<Value> = self
+            .days
+            .iter()
+            .map(|(date, day)| json!({ "date": date.to_string(), "up": day.up, "down": day.down }))
+            .collect();
+        let live: Vec<&LivePoint> = self
+            .live
+            .iter()
+            .filter(|point| {
+                point.time >= now.timestamp() - LIVE_SECONDS && point.time <= now.timestamp()
+            })
+            .collect();
+        json!({
+            "available": available,
+            "online": if available { self.online } else { 0 },
+            "up": up,
+            "down": down,
+            "today": today,
+            "month": month,
+            "total": self.total,
+            "live": live,
+            "days": days,
+        })
+    }
+
+    fn saved(&mut self) {
+        self.dirty = false;
+        self.storage_failed = false;
+        for day in self.days.values_mut() {
+            day.dirty = false;
+        }
+    }
+}
+
+struct Store {
+    connection: Connection,
+}
+
+impl Store {
+    fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::from_connection(Connection::open(path)?)
+    }
+
+    fn from_connection(connection: Connection) -> Result<Self> {
+        connection.busy_timeout(Duration::from_millis(250))?;
+        let version: u32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        ensure!(version <= 1, "unsupported traffic database version");
+        connection.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=FULL;
+             BEGIN;
+             CREATE TABLE IF NOT EXISTS traffic_days (
+                 date TEXT PRIMARY KEY,
+                 up INTEGER NOT NULL CHECK(up >= 0),
+                 down INTEGER NOT NULL CHECK(down >= 0)
+             );
+             CREATE TABLE IF NOT EXISTS traffic_counters (
+                 id TEXT PRIMARY KEY,
+                 tx INTEGER NOT NULL CHECK(tx >= 0),
+                 rx INTEGER NOT NULL CHECK(rx >= 0)
+             );
+             CREATE TABLE IF NOT EXISTS traffic_meta (
+                 id INTEGER PRIMARY KEY CHECK(id = 1),
+                 invocation TEXT,
+                 initialized INTEGER NOT NULL CHECK(initialized IN (0, 1))
+             );
+             PRAGMA user_version=1;
+             COMMIT;",
+        )?;
+        Ok(Self { connection })
+    }
+
+    fn load(&self) -> Result<State> {
+        let mut state = State::default();
+        let mut statement = self
+            .connection
+            .prepare("SELECT date, up, down FROM traffic_days ORDER BY date")?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, u64>(1)?,
+                row.get::<_, u64>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (date, up, down) = row?;
+            let date = NaiveDate::parse_from_str(&date, "%Y-%m-%d")
+                .context("invalid traffic history date")?;
+            state.total = state.total.saturating_add(up).saturating_add(down);
+            state.days.insert(
+                date,
+                Day {
+                    up,
+                    down,
+                    dirty: false,
+                },
+            );
+        }
+        let initialized: bool = self
+            .connection
+            .query_row(
+                "SELECT initialized FROM traffic_meta WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if initialized {
+            state.invocation = self.connection.query_row(
+                "SELECT invocation FROM traffic_meta WHERE id=1",
+                [],
+                |r| r.get(0),
+            )?;
+            let mut statement = self
+                .connection
+                .prepare("SELECT id, tx, rx FROM traffic_counters")?;
+            let rows = statement.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    Counters {
+                        tx: row.get(1)?,
+                        rx: row.get(2)?,
+                    },
+                ))
+            })?;
+            state.baseline = Some(rows.collect::<rusqlite::Result<HashMap<_, _>>>()?);
+        }
+        Ok(state)
+    }
+
+    fn save(&mut self, state: &State) -> Result<()> {
+        if !state.dirty {
+            return Ok(());
+        }
+        let Some(counters) = &state.baseline else {
+            return Ok(());
+        };
+        // Usage and baselines commit together: a crash cannot replay already
+        // saved bytes or advance the baseline without saving those bytes.
+        let transaction = self.connection.transaction()?;
+        {
+            let mut statement = transaction.prepare_cached(
+                "INSERT INTO traffic_days(date, up, down) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(date) DO UPDATE SET up=excluded.up, down=excluded.down",
+            )?;
+            for (date, day) in state.days.iter().filter(|(_, day)| day.dirty) {
+                statement.execute(params![date.to_string(), day.up, day.down])?;
+            }
+        }
+        transaction.execute("DELETE FROM traffic_counters", [])?;
+        {
+            let mut statement = transaction
+                .prepare_cached("INSERT INTO traffic_counters(id, tx, rx) VALUES (?1, ?2, ?3)")?;
+            for (id, counters) in counters {
+                statement.execute(params![id, counters.tx, counters.rx])?;
+            }
+        }
+        transaction.execute(
+            "INSERT INTO traffic_meta(id, initialized, invocation) VALUES (1, 1, ?1)
+             ON CONFLICT(id) DO UPDATE SET initialized=1, invocation=excluded.invocation",
+            params![state.invocation],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+}
+
+fn local_client() -> Result<Client> {
+    Ok(Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(1))
+        .timeout(Duration::from_secs(2))
+        .build()?)
+}
+
+async fn get_json<T: DeserializeOwned>(
+    client: &Client,
+    url: &str,
+    secret: &HeaderValue,
+) -> Result<T> {
+    let mut response = client
+        .get(url)
+        .header(AUTHORIZATION, secret.clone())
+        .send()
+        .await?;
+    ensure!(
+        response.status() == StatusCode::OK,
+        "statistics endpoint returned {}",
+        response.status()
+    );
+    ensure!(
+        response.content_length().unwrap_or(0) <= MAX_RESPONSE_BYTES as u64,
+        "statistics response too large"
+    );
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        ensure!(
+            chunk.len() <= MAX_RESPONSE_BYTES - body.len(),
+            "statistics response too large"
+        );
+        body.extend_from_slice(&chunk);
+    }
+    Ok(serde_json::from_slice(&body)?)
+}
+
+async fn sample(client: &Client) -> Result<(HashMap<String, Counters>, u64)> {
+    // Re-read the small secret to pick up installer rotations without keeping
+    // an obsolete credential for the lifetime of the web process.
+    let secret = tokio::fs::read_to_string(SECRET_PATH)
+        .await
+        .context("reading statistics secret")?;
+    let secret = secret.trim();
+    ensure!(!secret.is_empty(), "statistics secret is empty");
+    let mut secret = HeaderValue::from_str(secret).context("invalid statistics secret")?;
+    secret.set_sensitive(true);
+    let (traffic, online) = tokio::try_join!(
+        get_json::<HashMap<String, Counters>>(client, TRAFFIC_URL, &secret),
+        get_json::<HashMap<String, u64>>(client, ONLINE_URL, &secret),
+    )?;
+    let online = online
+        .values()
+        .try_fold(0_u64, |total, count| total.checked_add(*count))
+        .context("online connection count overflow")?;
+    Ok((traffic, online))
+}
+
+async fn collect(shared: Weak<RwLock<State>>) {
+    let opened = tokio::task::spawn_blocking(|| -> Result<(Store, State)> {
+        let store = Store::open(DATABASE_PATH)?;
+        let state = store.load()?;
+        Ok((store, state))
+    })
+    .await;
+    let (mut store, restored) = match opened {
+        Ok(Ok(value)) => value,
+        Ok(Err(error)) => {
+            eprintln!("traffic history unavailable: {error:#}");
+            return;
+        }
+        Err(error) => {
+            eprintln!("traffic history worker failed: {error}");
+            return;
+        }
+    };
+    let Some(state) = shared.upgrade() else {
+        return;
+    };
+    *state.write().expect("traffic state lock poisoned") = restored;
+    drop(state);
+    let client = match local_client() {
+        Ok(client) => client,
+        Err(error) => {
+            eprintln!("traffic client unavailable: {error:#}");
+            return;
+        }
+    };
+    let mut interval = tokio::time::interval(SAMPLE_INTERVAL);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut next_save = Instant::now();
+    let mut sampling_failed = false;
+    let mut storage_failed = false;
+    loop {
+        interval.tick().await;
+        let Some(state) = shared.upgrade() else {
+            return;
+        };
+        // systemd exposes a unique, unprivileged invocation ID for each activation.
+        // On older systems without it we still detect decreasing counters.
+        let invocation =
+            tokio::fs::read_link("/run/systemd/units/invocation:hysteria-server.service")
+                .await
+                .ok()
+                .and_then(|v| v.into_os_string().into_string().ok());
+        match sample(&client).await {
+            Ok((counters, online)) => {
+                let mut state = state.write().expect("traffic state lock poisoned");
+                state.set_invocation(invocation);
+                state.observe(Utc::now(), Instant::now(), counters, online);
+                sampling_failed = false;
+            }
+            Err(error) => {
+                state
+                    .write()
+                    .expect("traffic state lock poisoned")
+                    .unavailable();
+                if !sampling_failed {
+                    eprintln!("traffic statistics unavailable: {error:#}");
+                }
+                sampling_failed = true;
+            }
+        }
+        if Instant::now() < next_save {
+            continue;
+        }
+        let save_state = state.clone();
+        // SQLite work never blocks the Tokio executor. A read lock permits
+        // concurrent API snapshots while the transaction is being committed.
+        let saved = tokio::task::spawn_blocking(move || {
+            let result = store.save(&save_state.read().expect("traffic state lock poisoned"));
+            (store, result)
+        })
+        .await;
+        match saved {
+            Ok((returned_store, result)) => {
+                store = returned_store;
+                let mut state = state.write().expect("traffic state lock poisoned");
+                match result {
+                    Ok(()) => {
+                        state.saved();
+                        storage_failed = false;
+                    }
+                    Err(error) => {
+                        state.storage_failed = true;
+                        if !storage_failed {
+                            eprintln!("traffic history save failed: {error:#}");
+                        }
+                        storage_failed = true;
+                    }
+                }
+            }
+            Err(error) => {
+                state
+                    .write()
+                    .expect("traffic state lock poisoned")
+                    .storage_failed = true;
+                eprintln!("traffic history worker failed: {error}");
+                return;
+            }
+        }
+        next_save = Instant::now() + SAVE_INTERVAL;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wall(value: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(value)
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    fn counters(entries: &[(&str, u64, u64)]) -> HashMap<String, Counters> {
+        entries
+            .iter()
+            .map(|&(id, tx, rx)| (id.to_owned(), Counters { tx, rx }))
+            .collect()
+    }
+
+    #[test]
+    fn new_invocation_counts_all_bytes_even_after_panel_restart() {
+        let mut store = Store::from_connection(Connection::open_in_memory().unwrap()).unwrap();
+        let mut state = State::default();
+        let now = wall("2026-12-01T12:00:00Z");
+        state.set_invocation(Some("a".into()));
+        state.observe(now, Instant::now(), counters(&[("node", 100, 200)]), 1);
+        store.save(&state).unwrap();
+        let mut state = store.load().unwrap();
+        state.set_invocation(Some("b".into()));
+        state.observe(now, Instant::now(), counters(&[("node", 160, 290)]), 1);
+        assert_eq!(state.total, 450);
+    }
+
+    #[test]
+    fn initial_counters_are_not_invented_as_todays_usage() {
+        let mut state = State::default();
+        let now = wall("2026-12-01T12:00:00Z");
+        let tick = Instant::now();
+        state.observe(now, tick, counters(&[("node", 9_000, 40_000)]), 2);
+        let view = state.snapshot(now, tick);
+        assert_eq!(view["total"], 0);
+        assert_eq!(view["available"], false);
+        assert_eq!(view["live"], json!([]));
+
+        state.observe(
+            now + chrono::Duration::seconds(3),
+            tick + Duration::from_secs(3),
+            counters(&[("node", 9_060, 40_090)]),
+            2,
+        );
+        let view = state.snapshot(
+            now + chrono::Duration::seconds(3),
+            tick + Duration::from_secs(3),
+        );
+        assert_eq!(view["available"], true);
+        assert_eq!(view["online"], 2);
+        assert_eq!(view["up"].as_f64(), Some(20.0));
+        assert_eq!(view["down"].as_f64(), Some(30.0));
+        assert_eq!(view["total"], 150);
+        assert_eq!(
+            view["days"],
+            json!([{"date":"2026-12-01","up":60,"down":90}])
+        );
+    }
+
+    #[test]
+    fn decreased_counter_starts_a_new_epoch_for_both_directions() {
+        let mut state = State::default();
+        let now = wall("2026-12-01T12:00:00Z");
+        let tick = Instant::now();
+        state.observe(now, tick, counters(&[("node", 100, 200)]), 1);
+        state.observe(
+            now + chrono::Duration::seconds(3),
+            tick + Duration::from_secs(3),
+            counters(&[("node", 160, 290)]),
+            1,
+        );
+        // A reset can already have exceeded the old download counter.
+        state.observe(
+            now + chrono::Duration::seconds(6),
+            tick + Duration::from_secs(6),
+            counters(&[("node", 10, 400)]),
+            1,
+        );
+        let view = state.snapshot(
+            now + chrono::Duration::seconds(6),
+            tick + Duration::from_secs(6),
+        );
+        assert_eq!(view["total"], 560);
+        assert_eq!(view["days"][0]["up"], 70);
+        assert_eq!(view["days"][0]["down"], 490);
+    }
+
+    #[test]
+    fn disappeared_users_do_not_reset_other_users_counters() {
+        let mut state = State::default();
+        let now = wall("2026-12-01T12:00:00Z");
+        let tick = Instant::now();
+        state.observe(now, tick, counters(&[("a", 100, 200), ("b", 900, 800)]), 2);
+        state.observe(
+            now + chrono::Duration::seconds(3),
+            tick + Duration::from_secs(3),
+            counters(&[("a", 110, 220)]),
+            1,
+        );
+        state.observe(
+            now + chrono::Duration::seconds(6),
+            tick + Duration::from_secs(6),
+            counters(&[("a", 120, 240), ("b", 5, 15)]),
+            2,
+        );
+        let view = state.snapshot(
+            now + chrono::Duration::seconds(6),
+            tick + Duration::from_secs(6),
+        );
+        assert_eq!(view["total"], 80);
+        assert_eq!(view["days"][0]["up"], 25);
+        assert_eq!(view["days"][0]["down"], 55);
+    }
+
+    #[test]
+    fn offline_and_stale_samples_never_report_old_rates_as_live() {
+        let mut state = State::default();
+        let now = wall("2026-12-01T12:00:00Z");
+        let tick = Instant::now();
+        state.observe(now, tick, counters(&[("node", 100, 200)]), 1);
+        state.observe(
+            now + chrono::Duration::seconds(3),
+            tick + Duration::from_secs(3),
+            counters(&[("node", 160, 290)]),
+            1,
+        );
+        let stale = state.snapshot(
+            now + chrono::Duration::seconds(30),
+            tick + Duration::from_secs(30),
+        );
+        assert_eq!(stale["available"], false);
+        assert_eq!(stale["online"], 0);
+        assert_eq!(stale["up"], 0.0);
+        assert_eq!(stale["total"], 150);
+
+        state.unavailable();
+        let offline = state.snapshot(
+            now + chrono::Duration::seconds(4),
+            tick + Duration::from_secs(4),
+        );
+        assert_eq!(offline["available"], false);
+        assert_eq!(offline["down"], 0.0);
+        assert_eq!(offline["live"], stale["live"]);
+        state.observe(
+            now + chrono::Duration::seconds(30),
+            tick + Duration::from_secs(30),
+            counters(&[("node", 220, 380)]),
+            2,
+        );
+        let recovered = state.snapshot(
+            now + chrono::Duration::seconds(30),
+            tick + Duration::from_secs(30),
+        );
+        assert_eq!(recovered["total"], 300);
+        assert_eq!(recovered["available"], false);
+        assert_eq!(recovered["live"], offline["live"]);
+        state.observe(
+            now + chrono::Duration::seconds(33),
+            tick + Duration::from_secs(33),
+            counters(&[("node", 250, 440)]),
+            2,
+        );
+        let live = state.snapshot(
+            now + chrono::Duration::seconds(33),
+            tick + Duration::from_secs(33),
+        );
+        assert_eq!(live["available"], true);
+        assert_eq!(live["up"].as_f64(), Some(10.0));
+        assert_eq!(live["down"].as_f64(), Some(20.0));
+    }
+
+    #[test]
+    fn utc_rollover_changes_today_and_month_even_while_offline() {
+        let mut state = State::default();
+        let now = wall("2026-11-30T23:59:55Z");
+        let tick = Instant::now();
+        state.observe(now, tick, counters(&[("node", 0, 0)]), 1);
+        state.observe(
+            now + chrono::Duration::seconds(3),
+            tick + Duration::from_secs(3),
+            counters(&[("node", 30, 60)]),
+            1,
+        );
+        state.unavailable();
+        let midnight = state.snapshot(
+            now + chrono::Duration::seconds(5),
+            tick + Duration::from_secs(5),
+        );
+        assert_eq!(midnight["today"], 0);
+        assert_eq!(midnight["month"], 0);
+        assert_eq!(midnight["total"], 90);
+        state.observe(
+            now + chrono::Duration::seconds(6),
+            tick + Duration::from_secs(6),
+            counters(&[("node", 40, 80)]),
+            1,
+        );
+        let view = state.snapshot(
+            now + chrono::Duration::seconds(6),
+            tick + Duration::from_secs(6),
+        );
+        assert_eq!(view["today"], 30);
+        assert_eq!(view["month"], 30);
+        assert_eq!(view["total"], 120);
+        assert_eq!(
+            view["days"],
+            json!([
+                {"date":"2026-11-30","up":30,"down":60},
+                {"date":"2026-12-01","up":10,"down":20}
+            ])
+        );
+    }
+
+    #[test]
+    fn sqlite_restores_history_and_baselines_without_double_counting() {
+        let mut store = Store::from_connection(Connection::open_in_memory().unwrap()).unwrap();
+        let mut state = store.load().unwrap();
+        let now = wall("2026-12-01T12:00:00Z");
+        let tick = Instant::now();
+        state.observe(now, tick, counters(&[("node", 100, 200)]), 1);
+        state.observe(
+            now + chrono::Duration::seconds(3),
+            tick + Duration::from_secs(3),
+            counters(&[("node", 160, 320)]),
+            1,
+        );
+        store.save(&state).unwrap();
+        let mut restored = store.load().unwrap();
+        restored.observe(
+            now + chrono::Duration::seconds(30),
+            tick + Duration::from_secs(30),
+            counters(&[("node", 190, 380)]),
+            1,
+        );
+        let view = restored.snapshot(
+            now + chrono::Duration::seconds(30),
+            tick + Duration::from_secs(30),
+        );
+        assert_eq!(view["total"], 270);
+        assert_eq!(view["available"], false);
+        store.save(&restored).unwrap();
+        let restored_again = store.load().unwrap();
+        assert_eq!(restored_again.snapshot(now, tick)["total"], 270);
+    }
+
+    #[test]
+    fn an_empty_saved_baseline_still_counts_later_traffic() {
+        let mut store = Store::from_connection(Connection::open_in_memory().unwrap()).unwrap();
+        let mut state = store.load().unwrap();
+        let now = wall("2026-12-01T12:00:00Z");
+        let tick = Instant::now();
+        state.observe(now, tick, HashMap::new(), 0);
+        store.save(&state).unwrap();
+        let mut restored = store.load().unwrap();
+        restored.observe(
+            now + chrono::Duration::seconds(3),
+            tick + Duration::from_secs(3),
+            counters(&[("node", 10, 20)]),
+            1,
+        );
+        assert_eq!(restored.snapshot(now, tick)["total"], 30);
+    }
+
+    #[test]
+    fn failed_transaction_does_not_save_counters_without_usage() {
+        let mut store = Store::from_connection(Connection::open_in_memory().unwrap()).unwrap();
+        let mut state = store.load().unwrap();
+        let now = wall("2026-12-01T12:00:00Z");
+        let tick = Instant::now();
+        state.observe(now, tick, counters(&[("node", 10, 20)]), 1);
+        store.save(&state).unwrap();
+        state.observe(
+            now + chrono::Duration::seconds(3),
+            tick + Duration::from_secs(3),
+            counters(&[("node", 40, 80)]),
+            1,
+        );
+        store.connection.execute_batch("CREATE TRIGGER reject_counter BEFORE INSERT ON traffic_counters BEGIN SELECT RAISE(ABORT, 'read-only fixture'); END;").unwrap();
+        assert!(store.save(&state).is_err());
+        let mut restored = store.load().unwrap();
+        restored.observe(
+            now + chrono::Duration::seconds(6),
+            tick + Duration::from_secs(6),
+            counters(&[("node", 50, 100)]),
+            1,
+        );
+        assert_eq!(restored.snapshot(now, tick)["total"], 120);
+    }
+
+    #[test]
+    fn invalid_api_counters_are_not_coerced_to_zero() {
+        assert!(
+            serde_json::from_str::<HashMap<String, Counters>>(r#"{"node":{"tx":10}}"#).is_err()
+        );
+        assert!(
+            serde_json::from_str::<HashMap<String, Counters>>(r#"{"node":{"tx":-1,"rx":20}}"#)
+                .is_err()
+        );
+        assert!(serde_json::from_str::<HashMap<String, u64>>(r#"{"node":-1}"#).is_err());
+    }
+
+    #[test]
+    fn a_long_sampling_gap_preserves_usage_but_cannot_create_a_live_rate() {
+        let mut state = State::default();
+        let now = wall("2026-12-01T12:00:00Z");
+        let tick = Instant::now();
+        state.observe(now, tick, counters(&[("node", 100, 200)]), 1);
+        state.observe(
+            now + chrono::Duration::seconds(3),
+            tick + Duration::from_secs(3),
+            counters(&[("node", 160, 290)]),
+            1,
+        );
+        state.observe(
+            now + chrono::Duration::seconds(30),
+            tick + Duration::from_secs(30),
+            counters(&[("node", 220, 380)]),
+            1,
+        );
+        let view = state.snapshot(
+            now + chrono::Duration::seconds(30),
+            tick + Duration::from_secs(30),
+        );
+        assert_eq!(view["available"], false);
+        assert_eq!(view["total"], 300);
+        assert_eq!(
+            view["live"],
+            json!([{"time":1796126403_i64,"up":20.0,"down":30.0}])
+        );
+        let later = state.snapshot(
+            now + chrono::Duration::minutes(10),
+            tick + Duration::from_secs(600),
+        );
+        assert_eq!(later["live"], json!([]));
+    }
+
+    async fn http_response(response: String) -> (String, tokio::task::JoinHandle<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0_u8; 1024];
+            while !request.windows(4).any(|part| part == b"\r\n\r\n") {
+                let size = socket.read(&mut buffer).await.unwrap();
+                assert_ne!(size, 0, "request ended before headers");
+                request.extend_from_slice(&buffer[..size]);
+                assert!(
+                    request.len() < 8192,
+                    "request headers exceeded fixture bound"
+                );
+            }
+            socket.write_all(response.as_bytes()).await.unwrap();
+            String::from_utf8(request).unwrap()
+        });
+        (format!("http://{address}/traffic"), server)
+    }
+
+    #[tokio::test]
+    async fn http_sampling_authenticates_without_clearing_upstream_counters() {
+        let body = r#"{"node":{"tx":60,"rx":90}}"#;
+        let (url, server) = http_response(format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len(),
+        )).await;
+        let counters: HashMap<String, Counters> = get_json(
+            &local_client().unwrap(),
+            &url,
+            &HeaderValue::from_static("local-secret"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(counters["node"], Counters { tx: 60, rx: 90 });
+        let request = server.await.unwrap();
+        assert!(request.starts_with("GET /traffic HTTP/1.1\r\n"));
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains("\r\nauthorization: local-secret\r\n")
+        );
+    }
+
+    #[tokio::test]
+    async fn redirects_are_rejected_even_when_the_redirect_body_looks_valid() {
+        let (url, server) = http_response(
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/secret\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_owned(),
+        ).await;
+        let error = get_json::<HashMap<String, Counters>>(
+            &local_client().unwrap(),
+            &url,
+            &HeaderValue::from_static("local-secret"),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("302"));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn oversized_statistics_are_rejected_before_reading_the_body() {
+        let (url, server) = http_response(
+            "HTTP/1.1 200 OK\r\nContent-Length: 1048577\r\nConnection: close\r\n\r\n".to_owned(),
+        )
+        .await;
+        let error = get_json::<HashMap<String, Counters>>(
+            &local_client().unwrap(),
+            &url,
+            &HeaderValue::from_static("local-secret"),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("too large"));
+        server.await.unwrap();
+    }
+}

@@ -1,13 +1,12 @@
 #!/usr/bin/env bash
 #
-# Hysteria 2 一键安装 / 管理 / 排查脚本（仅支持 Debian 11+）
+# Hysteria 2 一键安装 / 管理 / 排查脚本（Debian 11/12/13 amd64）
 # https://github.com/Rczlin/Hysteria2EazyInstaller
 #
 
-export LANG=en_US.UTF-8
+export LANG=C.UTF-8
 
-SCRIPT_VERSION="2.0.0"
-SCRIPT_RAW_URL="https://raw.githubusercontent.com/Rczlin/Hysteria2EazyInstaller/refs/heads/main/Hy2Installer.sh"
+SCRIPT_VERSION="3.0.0"
 
 HY_DIR="${HY_DIR:-/etc/hysteria}"
 HY_CONF="$HY_DIR/config.yaml"
@@ -22,9 +21,17 @@ HY2_CMD="/usr/bin/hy2"
 CERT_PATH="$HY_DIR/cert.crt"
 KEY_PATH="$HY_DIR/private.key"
 
+PANEL_DIR=/etc/hy2-panel
+PANEL_DATA=/var/lib/hy2-panel
+PANEL_BIN=/usr/local/bin/hy2-panel
+PANEL_UNIT=/etc/systemd/system/hy2-panel.service
+HELPER_UNIT=/etc/systemd/system/hy2-helper.service
+PANEL_RELEASE=https://github.com/Rczlin/Hysteria2EazyInstaller/releases/latest/download
+PANEL_HOOK=/etc/letsencrypt/renewal-hooks/deploy/hy2-panel
+
 MIN_HOP_INTERVAL=5
 UDP_BUF_SIZE=16777216
-REQUIRED_PKGS=(curl ca-certificates openssl qrencode nftables iproute2)
+REQUIRED_PKGS=(curl ca-certificates openssl qrencode nftables iproute2 util-linux)
 
 RED="\033[31m"
 GREEN="\033[32m"
@@ -56,31 +63,25 @@ client_url_output=""
 client_official_url_output=""
 clash_line_output=""
 qr_text_output=""
+pin_sha256=""
 
 # ============================================================================
 # 基础检查
 # ============================================================================
 
 check_root(){
-    [[ $EUID -ne 0 ]] && red "注意: 请在 root 用户下运行脚本" && exit 1
+    if [[ $EUID -ne 0 ]]; then red "注意: 请在 root 用户下运行脚本"; exit 1; fi
 }
 
 check_os(){
     if [[ ! -r /etc/os-release ]]; then
-        red "无法识别系统（缺少 /etc/os-release），本脚本仅支持 Debian 11 及以上"
+        red "无法识别系统（缺少 /etc/os-release）"
         exit 1
     fi
     # shellcheck source=/dev/null
     . /etc/os-release
-    if [[ ${ID:-} != "debian" ]]; then
-        red "当前系统为 ${PRETTY_NAME:-未知}，本脚本仅支持 Debian 11 及以上"
-        exit 1
-    fi
-    local major="${VERSION_ID%%.*}"
-    if [[ -z $major ]]; then
-        yellow "检测到 Debian testing/sid（${PRETTY_NAME:-}），继续运行但未经充分测试"
-    elif (( major < 11 )); then
-        red "当前为 ${PRETTY_NAME}，本脚本仅支持 Debian 11 及以上"
+    if [[ ${ID:-} != debian || ! ${VERSION_ID:-} =~ ^(11|12|13)(\.[0-9]+)?$ ]] || ! hy_arch >/dev/null; then
+        red "当前为 ${PRETTY_NAME:-未知} $(uname -m)，仅支持 Debian 11/12/13 amd64"
         exit 1
     fi
     if ! command -v systemctl >/dev/null 2>&1; then
@@ -147,7 +148,7 @@ is_valid_password(){ [[ $1 =~ ^[A-Za-z0-9._~@+=-]{8,128}$ ]]; }
 is_valid_domain(){ [[ $1 =~ ^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$ ]]; }
 is_valid_proxysite(){ [[ $1 =~ ^[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~/%-]*)?$ ]]; }
 
-random_password(){ tr -dc 'A-Za-z0-9' </dev/urandom | head -c 32; }
+random_password(){ od -An -N16 -tx1 /dev/urandom | tr -d ' \n'; }
 
 is_range_mode(){ [[ -n $firstport && -n $endport ]]; }
 
@@ -208,9 +209,7 @@ show_recent_errors(){
 }
 
 restart_service(){
-    systemctl restart "$HY_SERVICE"
-    sleep 2
-    if service_active; then
+    if systemctl restart "$HY_SERVICE" && sleep 2 && service_active; then
         green "Hysteria 2 已重启并运行中"
         return 0
     fi
@@ -243,8 +242,8 @@ save_state(){
             printf 'bandwidth_value=%q\n' "$bandwidth_value"
             printf 'ufw_rule=%q\n' "$ufw_rule"
         } > "$tmp"
-    )
-    mv -f "$tmp" "$HY_ENV"
+    ) || return 1
+    mv -f "$tmp" "$HY_ENV" || return 1
     chmod 600 "$HY_ENV"
 }
 
@@ -326,14 +325,28 @@ inst_cert_input(){
     insecure=1
 }
 
+cert_pin(){
+    local fingerprint
+    fingerprint=$(openssl x509 -in "${1:-$CERT_PATH}" -noout -fingerprint -sha256 2>/dev/null) || return 1
+    fingerprint=${fingerprint#*=}
+    fingerprint=${fingerprint//:/}
+    [[ $fingerprint =~ ^[a-fA-F0-9]{64}$ ]] || return 1
+    printf '%s\n' "${fingerprint,,}"
+}
+
 gen_cert(){
-    mkdir -p "$HY_DIR"
-    openssl ecparam -genkey -name prime256v1 -out "$KEY_PATH" 2>/dev/null &&
-    openssl req -new -x509 -days 36500 -key "$KEY_PATH" -out "$CERT_PATH" -subj "/CN=$hy_domain" 2>/dev/null
-    if [[ ! -s $CERT_PATH || ! -s $KEY_PATH ]]; then
+    local tmp
+    mkdir -p "$HY_DIR" || return 1
+    tmp=$(mktemp -d "$HY_DIR/.cert.XXXXXX") || return 1
+    if ! openssl req -new -x509 -nodes -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+        -days 36500 -keyout "$tmp/key" -out "$tmp/cert" -subj "/CN=$hy_domain" \
+        -addext "subjectAltName=DNS:$hy_domain" 2>/dev/null || ! cert_pin "$tmp/cert" >/dev/null ||
+        ! mv -f "$tmp/key" "$KEY_PATH" || ! mv -f "$tmp/cert" "$CERT_PATH"; then
+        rm -rf "$tmp"
         red "自签证书生成失败"
         return 1
     fi
+    rmdir "$tmp"
     green "已生成自签证书（CN=$hy_domain）"
 }
 
@@ -360,7 +373,7 @@ inst_port_config(){
         fi
         if [[ -n $occupants ]]; then
             yellow "以下 UDP 端口已被其他程序占用："
-            echo "$occupants" | sed 's/^/  /'
+            printf '  %s\n' "${occupants//$'\n'/$'\n  '}"
             continue
         fi
         break
@@ -383,7 +396,7 @@ inst_port_config(){
 
 inst_pwd(){
     local default_pwd input
-    default_pwd=$(random_password)
+    default_pwd=$(random_password) && is_valid_password "$default_pwd" || return 1
     while true; do
         read -rp "设置 Hysteria 2 密码（8-128 位，可用字母数字和 ._~@+=-），回车随机生成: " input
         if [[ -z $input ]]; then
@@ -438,13 +451,42 @@ inst_bandwidth(){
 # 配置生成
 # ============================================================================
 
-generate_config(){
-    local tmp="$HY_CONF.tmp" listen_value
-    mkdir -p "$HY_DIR"
+# 仅管理文件开头的完整统计块；卸载时保留其余字节（包括末尾换行）。
+stats_block(){
+    local secret
+    secret=$(<"$PANEL_DIR/stats.secret") || return 1
+    [[ $secret =~ ^[a-zA-Z0-9]{32,128}$ ]] || return 1
+    printf '%s\n' '# hy2-panel begin' 'trafficStats:' '  listen: 127.0.0.1:19999' "  secret: \"$secret\"" '# hy2-panel end'
+}
+
+stats_config(){
+    case "$1" in
+        add)
+            if grep -Eiq "^[[:space:]]*([\"']?trafficStats[\"']?[[:space:]]*:|---|# hy2-panel begin)" "$HY_CONF"; then
+                red "已有 trafficStats 或非标准配置，拒绝覆盖" >&2
+                return 1
+            fi
+            stats_block && cat "$HY_CONF" ;;
+        remove)
+            local block
+            block=$(stats_block) || return 1
+            if [[ $(head -n 5 "$HY_CONF") != "$block" ]]; then
+                red "统计配置已被修改，拒绝自动删除" >&2
+                return 1
+            fi
+            tail -n +6 "$HY_CONF" ;;
+    esac
+}
+
+render_config(){
+    local listen_value
     if is_range_mode; then listen_value=":${firstport}-${endport}"; else listen_value=":$port"; fi
 
     {
-        cat << EOF
+        if [[ -f $PANEL_DIR/stats.secret || -f $PANEL_DIR/panel.env ]]; then
+            stats_block || return 1
+        fi
+        cat << EOF || return 1
 # 由 hy2 管理脚本生成，参数保存在 $HY_ENV
 listen: $listen_value
 
@@ -464,7 +506,7 @@ auth:
 
 EOF
         if [[ $limit_bandwidth == "yes" ]]; then
-            cat << EOF
+            cat << EOF || return 1
 bandwidth:
   up: ${bandwidth_value} mbps
   down: ${bandwidth_value} mbps
@@ -473,14 +515,14 @@ EOF
         fi
         echo "masquerade:"
         if [[ $masq_type == "proxy" ]]; then
-            cat << EOF
+            cat << EOF || return 1
   type: proxy
   proxy:
     url: https://$proxysite
     rewriteHost: true
 EOF
         else
-            cat << 'EOF'
+            cat << 'EOF' || return 1
   type: string
   string:
     content: |
@@ -517,14 +559,22 @@ EOF
     statusCode: 403
 EOF
         fi
-    } > "$tmp"
-    mv -f "$tmp" "$HY_CONF"
-    save_state
+    }
+}
+
+generate_config(){
+    local tmp="$HY_CONF.tmp"
+    mkdir -p "$HY_DIR" || return 1
+    (umask 077; render_config > "$tmp") || return 1
+    mv -f "$tmp" "$HY_CONF" || return 1
+    save_state || return 1
     fix_permissions
 }
 
 generate_client_config(){
     local server_port_string last_ip insecure_bool transport_yaml="" transport_json="" encoded_pwd encoded_sni
+    client_yaml_output="" client_json_output="" client_url_output="" client_official_url_output="" clash_line_output="" qr_text_output=""
+    pin_sha256=$(cert_pin) || { red "无法读取证书 SHA256，已停止生成节点" >&2; return 1; }
     if ! realip; then
         yellow "获取公网 IP 失败，分享链接中使用 YOUR_SERVER_IP 占位"
         ip="YOUR_SERVER_IP"
@@ -538,13 +588,14 @@ generate_client_config(){
         transport_json=$',\n  "transport": {\n    "udp": {\n      "hopInterval": "'"${hop_interval}s"$'"\n    }\n  }'
     fi
 
-    client_yaml_output="server: $last_ip:$server_port_string
+    client_yaml_output="server: \"$last_ip:$server_port_string\"
 
-auth: $auth_pwd
+auth: \"$auth_pwd\"
 
 tls:
-  sni: $hy_domain
+  sni: \"$hy_domain\"
   insecure: $insecure_bool
+  pinSHA256: \"$pin_sha256\"
 
 quic:
   initStreamReceiveWindow: 16777216
@@ -562,7 +613,8 @@ socks5:
   \"auth\": \"$auth_pwd\",
   \"tls\": {
     \"sni\": \"$hy_domain\",
-    \"insecure\": $insecure_bool
+    \"insecure\": $insecure_bool,
+    \"pinSHA256\": \"$pin_sha256\"
   },
   \"quic\": {
     \"initStreamReceiveWindow\": 16777216,
@@ -579,21 +631,21 @@ socks5:
     encoded_sni=$(urlencode "$hy_domain")
     # 兼容链接使用纯数字端口 + mport，避免部分客户端把端口范围当作非法 URI 端口；
     # 官方链接保留 Hysteria 2 原生多端口地址格式。
+    local query="insecure=$insecure&sni=$encoded_sni&pinSHA256=$pin_sha256" mport="" clash_ports=""
     if is_range_mode; then
-        client_url_output="hy2://${encoded_pwd}@${last_ip}:${port}/?mport=${server_port_string}&insecure=${insecure}&sni=${encoded_sni}#Hysteria2"
-        client_official_url_output="hysteria2://${encoded_pwd}@${last_ip}:${server_port_string}/?insecure=${insecure}&sni=${encoded_sni}#Hysteria2"
-        clash_line_output="- {name: \"Hysteria2\", type: hysteria2, server: \"$ip\", port: $port, ports: \"$firstport-$endport\", hop-interval: ${hop_interval}, password: \"$auth_pwd\", sni: \"$hy_domain\", skip-cert-verify: $insecure_bool, udp: true}"
-    else
-        client_url_output="hy2://${encoded_pwd}@${last_ip}:${port}/?insecure=${insecure}&sni=${encoded_sni}#Hysteria2"
-        client_official_url_output="$client_url_output"
-        clash_line_output="- {name: \"Hysteria2\", type: hysteria2, server: \"$ip\", port: $port, password: \"$auth_pwd\", sni: \"$hy_domain\", skip-cert-verify: $insecure_bool, udp: true}"
+        mport="mport=$server_port_string&"
+        clash_ports=" ports: \"$server_port_string\", hop-interval: $hop_interval,"
     fi
-
-    qr_text_output=""
-    command -v qrencode >/dev/null 2>&1 && qr_text_output=$(qrencode -t ANSIUTF8 "$client_url_output")
+    client_url_output="hy2://${encoded_pwd}@${last_ip}:${port}/?${mport}${query}#Hysteria2"
+    client_official_url_output="hysteria2://${encoded_pwd}@${last_ip}:${server_port_string}/?${query}#Hysteria2"
+    clash_line_output="- {name: \"Hysteria2\", type: hysteria2, server: \"$ip\", port: $port,$clash_ports password: \"$auth_pwd\", sni: \"$hy_domain\", skip-cert-verify: $insecure_bool, fingerprint: \"$pin_sha256\", udp: true}"
+    if command -v qrencode >/dev/null 2>&1; then
+        qr_text_output=$(printf '%s' "$client_url_output" | qrencode -t ANSIUTF8) || qr_text_output=""
+    fi
 }
 
 print_client_config(){
+    yellow "证书 pinSHA256：$pin_sha256（导入后请确认客户端支持并保留此指纹）"
     yellow "Hysteria 2 客户端 YAML 配置如下"
     red "$client_yaml_output"
     yellow "Hysteria 2 客户端 JSON 配置如下"
@@ -601,7 +653,7 @@ print_client_config(){
     yellow "Hysteria 2 兼容节点分享链接（推荐导入 NekoBox 等客户端）如下"
     red "$client_url_output"
     if [[ $client_official_url_output != "$client_url_output" ]]; then
-        yellow "Hysteria 2 官方原生端口跳跃链接如下"
+        yellow "Hysteria 2 官方原生链接如下"
         red "$client_official_url_output"
     fi
     yellow "Clash Verge YAML 单行节点（粘贴到 proxies: 下）如下"
@@ -629,71 +681,79 @@ get_hysteria_latest_version(){
 }
 
 hy_arch(){
-    case "$(uname -m)" in
-        i386|i686) echo "386" ;;
-        x86_64|amd64) echo "amd64" ;;
-        armv7|armv7l|armv6l) echo "arm" ;;
-        armv8|aarch64|arm64) echo "arm64" ;;
-        s390x) echo "s390x" ;;
-        riscv64) echo "riscv64" ;;
-        *) return 1 ;;
-    esac
+    [[ $(uname -m) =~ ^(x86_64|amd64)$ && $(dpkg --print-architecture) == amd64 ]] || return 1
+    echo amd64
+}
+
+verify_sha256(){
+    local expected actual
+    expected=$(awk -v f="$3" 'NF==2 {n=split($2,a,"/"); if (a[n]==f) print $1}' <<< "$2") || return 1
+    [[ $expected =~ ^[a-fA-F0-9]{64}$ ]] || return 1
+    actual=$(sha256sum "$1") || return 1
+    [[ ${actual%% *} == "${expected,,}" ]]
+}
+
+download_release(){
+    local dest=$1 base=$2 asset=$3 manifest=$4 hashes
+    if ! hashes=$(curl --proto '=https' -fsSL -m 30 "$base/$manifest") ||
+       ! curl --proto '=https' -fsSL -m 300 -o "$dest" "$base/$asset" ||
+       ! verify_sha256 "$dest" "$hashes" "$asset"; then
+        red "下载或 SHA256 校验失败，未安装 $asset"
+        return 1
+    fi
+    chmod 755 "$dest"
 }
 
 install_hysteria_binary(){
-    local arch version base tmp_bin expected actual
+    local arch version base tmp_bin
     if ! arch=$(hy_arch); then
         red "不支持的 CPU 架构：$(uname -m)"
         return 1
     fi
     version=$(get_hysteria_latest_version)
-    if [[ -z $version ]]; then
+    if [[ ! $version =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
         red "获取 Hysteria 最新版本失败，请检查服务器到 GitHub 的网络"
         return 1
     fi
 
     base="https://github.com/apernet/hysteria/releases/download/app/${version}"
-    tmp_bin=$(mktemp /tmp/hysteria.XXXXXX)
+    tmp_bin=$(mktemp "$HY_BIN.XXXXXX") || return 1
     yellow "正在下载 Hysteria 2 ${version}（linux-${arch}）"
-    if ! curl -fL --progress-bar -m 300 -o "$tmp_bin" "$base/hysteria-linux-${arch}"; then
+    if ! download_release "$tmp_bin" "$base" "hysteria-linux-${arch}" hashes.txt ||
+       ! "$tmp_bin" version >/dev/null 2>&1 || ! mv -f "$tmp_bin" "$HY_BIN"; then
         rm -f "$tmp_bin"
-        red "下载 Hysteria 2 二进制失败：$base/hysteria-linux-${arch}"
+        red "无法安装 Hysteria 2 二进制"
         return 1
     fi
-
-    expected=$(curl -fsSL -m 15 "$base/hashes.txt" 2>/dev/null \
-        | awk -v f="hysteria-linux-${arch}" '{ n = split($2, a, "/"); if (a[n] == f) { print $1; exit } }')
-    if [[ -n $expected ]]; then
-        actual=$(sha256sum "$tmp_bin" | awk '{print $1}')
-        if [[ $actual != "$expected" ]]; then
-            rm -f "$tmp_bin"
-            red "SHA256 校验失败（期望 $expected，实际 $actual），已放弃安装"
-            return 1
-        fi
-        green "SHA256 校验通过"
-    else
-        yellow "未能获取 hashes.txt，跳过 SHA256 校验"
-    fi
-
-    chmod 755 "$tmp_bin"
-    if ! "$tmp_bin" version >/dev/null 2>&1; then
-        rm -f "$tmp_bin"
-        red "Hysteria 2 二进制无法运行，请检查架构"
-        return 1
-    fi
-    mv -f "$tmp_bin" "$HY_BIN"
     green "已安装 Hysteria 2 ${version}"
+}
+
+update_core(){
+    local dir active=0
+    [[ -x $HY_BIN && -f $HY_CONF ]] || { red "请先安装 Hysteria 2"; return 1; }
+    service_active && active=1
+    dir=$(mktemp -d "$HY_BIN.XXXXXX") || return 1
+    if ! ln "$HY_BIN" "$dir/previous" || ! install_hysteria_binary; then
+        rm -rf "$dir"
+        return 1
+    fi
+    if (( active )) && ! restart_service; then
+        red "新内核启动失败，正在回滚"
+        mv -f "$dir/previous" "$HY_BIN" && restart_service
+        rmdir "$dir"
+        return 1
+    fi
+    rm -rf "$dir"
 }
 
 install_hysteria_service(){
     if ! id "$HY_USER" &>/dev/null; then
-        useradd -r -d "$HY_HOME" -m -s /usr/sbin/nologin "$HY_USER"
+        useradd -r -d "$HY_HOME" -m -s /usr/sbin/nologin "$HY_USER" || return 1
     fi
-    rm -f /etc/systemd/system/hysteria-server@.service
 
     # CAP_NET_ADMIN：内置端口跳跃需要写 nftables/iptables 规则
     # CAP_NET_RAW：iptables 回退路径需要
-    cat > "$HY_UNIT" << EOF
+    cat > "$HY_UNIT" << EOF || return 1
 [Unit]
 Description=Hysteria 2 Server Service
 Documentation=https://v2.hysteria.network/
@@ -760,21 +820,341 @@ install_hy2_command(){
         src="${BASH_SOURCE[0]}"
     fi
     [[ $src == /dev/fd/* || $src == /proc/*/fd/* ]] && src=""
-    [[ $(readlink -f "$src" 2>/dev/null) == "$(readlink -f "$HY2_CMD" 2>/dev/null)" ]] && return 0
-
+    tmp=$(mktemp "$HY2_CMD.XXXXXX") || return 1
     if [[ -n $src ]]; then
-        cp -f "$src" "$HY2_CMD"
+        cat "$src" > "$tmp" || { rm -f "$tmp"; return 1; }
     else
-        # 通过管道运行时没有本地文件，直接从仓库下载一份
-        tmp=$(mktemp)
-        if ! curl -fsSL -m 30 -o "$tmp" "$SCRIPT_RAW_URL" || ! bash -n "$tmp"; then
+        if ! download_release "$tmp" "$PANEL_RELEASE" Hy2Installer.sh Hy2Installer.sh.sha256; then
             rm -f "$tmp"
-            yellow "hy2 命令注册失败（无法获取脚本），可稍后用本地脚本运行菜单 6 重新注册"
             return 1
         fi
-        mv -f "$tmp" "$HY2_CMD"
     fi
-    chmod 755 "$HY2_CMD"
+    if ! bash -n "$tmp" || ! chown root:root "$tmp" || ! chmod 755 "$tmp" || ! mv -fT "$tmp" "$HY2_CMD"; then
+        rm -f "$tmp"
+        return 1
+    fi
+}
+
+# ============================================================================
+# 可选个人面板：Web 进程不拥有节点配置或管理脚本的写权限。
+# ============================================================================
+
+change_stats(){
+    local dir active=0
+    [[ -f $HY_CONF && ! -L $HY_CONF ]] || { red "拒绝替换非普通配置文件"; return 1; }
+    service_active && active=1
+    dir=$(mktemp -d "$HY_DIR/.stats.XXXXXX") || return 1
+    if ! ln "$HY_CONF" "$dir/previous" || ! cp -p "$HY_CONF" "$dir/config" ||
+       ! stats_config "$1" > "$dir/config" || ! chmod o-rwx "$dir/config" || ! mv -f "$dir/config" "$HY_CONF"; then
+        rm -rf "$dir"
+        return 1
+    fi
+    if (( active )) && ! restart_service; then
+        red "统计设置未生效，正在恢复原配置"
+        mv -f "$dir/previous" "$HY_CONF" && restart_service
+        rmdir "$dir"
+        return 1
+    fi
+    rm -rf "$dir"
+}
+
+panel_installed(){
+    [[ -f $PANEL_DIR/panel.env && -x $PANEL_BIN ]] || { red "请先运行 hy2 panel install"; return 1; }
+}
+
+panel_info(){
+    local HY2_LISTEN HY2_TLS HY2_HOST p pin
+    panel_installed || return 1
+    # shellcheck source=/dev/null
+    . "$PANEL_DIR/panel.env" || return 1
+    p=${HY2_LISTEN##*:}
+    if [[ $HY2_TLS == 1 ]]; then
+        pin=$(cert_pin "$PANEL_DIR/panel.crt") || { red "无法读取面板证书"; return 1; }
+        green "面板：https://$HY2_HOST:$p/"
+        yellow "面板证书 SHA256：$pin（自签证书请先核对指纹，再登录）"
+        echo "请检查防火墙及安全组 TCP $p，建议仅放行自己的 IP。"
+    else
+        green "仅本机访问：http://127.0.0.1:$p/"
+        echo "在电脑运行：ssh -N -L $p:127.0.0.1:$p 用户名@服务器地址"
+    fi
+    echo "重置面板密码：hy2 panel reset"
+}
+
+panel_password(){
+    local password repeat generated=0
+    IFS= read -rs -p '设置面板独立密码（12–128 字节，回车随机生成）: ' password || return 1
+    echo
+    if [[ -z $password ]]; then
+        password=$(openssl rand -hex 16) || return 1
+        generated=1
+    else
+        IFS= read -rs -p '请再次输入面板密码: ' repeat || return 1
+        echo
+        [[ $password == "$repeat" ]] || { red "两次密码不一致"; return 1; }
+    fi
+    printf '%s\n' "$password" | runuser -u hy2-panel -- "$PANEL_BIN" password || return 1
+    if (( generated )); then yellow "面板密码（仅显示一次）：$password"; fi
+}
+
+panel_self_signed(){
+    local octet='(0|[1-9][0-9]{0,2})'
+    [[ $1 =~ ^$octet(\.$octet){3}$ ]] || return 1
+    openssl req -new -x509 -nodes -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+        -days 365 -subj "/CN=$1" -addext "subjectAltName=IP:$1" \
+        -keyout "$PANEL_DIR/panel.key" -out "$PANEL_DIR/panel.crt" 2>/dev/null &&
+        openssl x509 -in "$PANEL_DIR/panel.crt" -checkip "$1" -noout >/dev/null
+}
+
+panel_acme(){
+    local lineage=/etc/letsencrypt/live/hy2-panel
+    yellow "请确认域名 A 记录指向本机，且 TCP 80 可供 Certbot 验证和续期。"
+    certbot certonly --standalone --cert-name hy2-panel -d "$1" || return 1
+    cat > "$PANEL_HOOK" <<'HOOK' || return 1
+#!/bin/sh
+set -eu
+[ "$RENEWED_LINEAGE" = /etc/letsencrypt/live/hy2-panel ] || exit 0
+cd /etc/hy2-panel
+install -m 640 -g hy2-panel "$RENEWED_LINEAGE/fullchain.pem" panel.crt.new
+install -m 640 -g hy2-panel "$RENEWED_LINEAGE/privkey.pem" panel.key.new
+mv -f panel.crt.new panel.crt
+mv -f panel.key.new panel.key
+systemctl try-restart hy2-panel.service
+HOOK
+    chmod 700 "$PANEL_HOOK" && systemctl enable --now certbot.timer &&
+        install -m 640 -g hy2-panel "$lineage/fullchain.pem" "$PANEL_DIR/panel.crt" &&
+        install -m 640 -g hy2-panel "$lineage/privkey.pem" "$PANEL_DIR/panel.key"
+}
+
+panel_units(){
+    cat > "$HELPER_UNIT" <<EOF || return 1
+[Unit]
+Description=HY2 privileged helper
+
+[Service]
+User=root
+Group=hy2-panel
+RuntimeDirectory=hy2-helper
+RuntimeDirectoryMode=0750
+UMask=0077
+ExecStart=$PANEL_BIN helper
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    cat > "$PANEL_UNIT" <<EOF || return 1
+[Unit]
+Description=HY2 personal panel
+After=network.target hy2-helper.service
+Wants=hy2-helper.service
+
+[Service]
+User=hy2-panel
+Group=hy2-panel
+EnvironmentFile=$PANEL_DIR/panel.env
+WorkingDirectory=$PANEL_DATA
+ExecStart=$PANEL_BIN serve
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=$PANEL_DATA
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    chmod 644 "$HELPER_UNIT" "$PANEL_UNIT" && systemctl daemon-reload
+}
+
+panel_stage(){
+    local asset=hy2-panel-linux-amd64
+    if [[ $1 == install && -n ${HY2_PANEL_BIN:-} ]]; then
+        yellow "使用本地受信任面板文件：$HY2_PANEL_BIN"
+        install -m 755 -- "$HY2_PANEL_BIN" "$2" || return 1
+    else
+        download_release "$2" "$PANEL_RELEASE" "$asset" "$asset.sha256" || return 1
+    fi
+    runuser -u hy2-panel -- "$2" version
+}
+
+panel_healthy(){
+    local unit pid
+    for unit in hy2-helper hy2-panel; do
+        pid=$(systemctl show -p MainPID --value "$unit") || return 1
+        [[ /proc/$pid/exe -ef $PANEL_BIN ]] || return 1
+    done
+    [[ -S /run/hy2-helper/control ]]
+}
+
+# 单独的临时 systemd 服务检查重启结果，避免更新 helper 时中断回滚操作。
+panel_activate(){
+    local previous="$1.old"
+    sleep 2
+    if ! ln "$PANEL_BIN" "$previous" || ! mv -f "$1" "$PANEL_BIN"; then
+        rm -f "$1" "$previous"
+        return 1
+    fi
+    if systemctl --no-block restart hy2-helper hy2-panel && sleep 3 && panel_healthy; then
+        rm -f "$previous"
+        return 0
+    fi
+    red "面板重启失败，正在回滚"
+    mv -f "$previous" "$PANEL_BIN" && systemctl --no-block restart hy2-helper hy2-panel
+    return 1
+}
+
+panel_update(){
+    local tmp
+    panel_installed || return 1
+    tmp=$(mktemp "$PANEL_BIN.XXXXXX") || return 1
+    if ! panel_stage update "$tmp" || ! systemd-run --quiet --collect --unit=hy2-panel-upgrade \
+        /bin/bash -c "source /usr/bin/hy2 && panel_activate \"\$1\"" hy2 "$tmp"; then
+        rm -f "$tmp"
+        return 1
+    fi
+    green "面板已校验，正在后台重启。稍后请重新登录；结果见 journalctl -u hy2-panel-upgrade"
+}
+
+panel_cleanup(){
+    if [[ -e $PANEL_UNIT || -e $HELPER_UNIT ]]; then
+        systemctl disable --now hy2-panel hy2-helper >/dev/null 2>&1
+        rm -f "$PANEL_UNIT" "$HELPER_UNIT"
+        systemctl daemon-reload
+    fi
+    if [[ -f $PANEL_HOOK ]]; then
+        rm -f "$PANEL_HOOK"
+        certbot delete -n --cert-name hy2-panel || yellow "请检查 Certbot 的 hy2-panel 证书"
+    fi
+    rm -f "$PANEL_BIN"
+    rm -rf "$PANEL_DATA" "$PANEL_DIR"
+    userdel hy2-panel
+}
+
+cleanup_install(){
+    local saved=$1 was_running=$2
+    trap '' INT TERM
+    if [[ -n $saved && -f $saved/config && ! $saved/config -ef $HY_CONF ]]; then
+        mv -f "$saved/config" "$HY_CONF" || { red '恢复配置失败，请检查节点后再卸载面板'; return 1; }
+        if (( was_running )); then restart_service; fi
+    fi
+    [[ -z $saved ]] || rm -rf -- "$saved"
+    panel_cleanup
+}
+
+panel_install() (
+    local mode p host=127.0.0.1 listen=127.0.0.1 tls=0 path original='' running=0
+    if [[ ! -x $HY_BIN || ! -f $HY_CONF ]] || ! require_installed || ! cert_pin >/dev/null; then
+        red "请先安装 Hysteria 2 并检查自签证书"; exit 1;
+    fi
+    for path in "$PANEL_BIN" "$PANEL_UNIT" "$HELPER_UNIT" "$PANEL_DATA" "$PANEL_DIR" "$PANEL_HOOK"; do
+        if [[ -e $path || -L $path ]]; then
+            red "已存在 $path，拒绝覆盖。若已安装请用 hy2 panel info 或 hy2 panel update"
+            exit 1
+        fi
+    done
+    if id hy2-panel &>/dev/null || getent group hy2-panel >/dev/null; then
+        red "已有同名用户或组 hy2-panel，拒绝复用"; exit 1
+    fi
+    echo '1. 仅本机 HTTP + SSH 隧道（推荐）  2. 公网 IPv4 + 自签 HTTPS  3. 域名 + ACME HTTPS'
+    read_input_with_default mode '面板访问方式' 1
+    case $mode in
+        1) ;;
+        2)
+            read -rp '请输入服务器公网 IPv4: ' host || exit 1
+            listen=0.0.0.0 tls=1 ;;
+        3)
+            read -rp '请输入面板域名: ' host || exit 1
+            is_valid_domain "$host" && [[ $host == *.* && ! $host =~ ^[.0-9]+$ ]] || { red "域名无效"; exit 1; }
+            if [[ -e /etc/letsencrypt/live/hy2-panel || -e /etc/letsencrypt/renewal/hy2-panel.conf ]]; then
+                red "已有同名 ACME 证书，拒绝覆盖"; exit 1
+            fi
+            listen=0.0.0.0 tls=1
+            REQUIRED_PKGS+=(certbot) ;;
+        *) red "无效访问方式"; exit 1 ;;
+    esac
+    read_input_with_default p '面板 TCP 端口（1024–65535，19999 除外）' 8443
+    if [[ ! $p =~ ^[1-9][0-9]{3,4}$ ]] || (( p < 1024 || p > 65535 || p == 19999 )); then
+        red "端口无效"; exit 1
+    fi
+    ensure_packages || exit 1
+    if [[ -n $(ss -Hltn "sport = :$p or sport = :19999") ]]; then
+        red "面板端口 $p 或统计端口 19999 已被占用"; exit 1
+    fi
+    if [[ ${1:-} != registered ]]; then install_hy2_command || exit 1; fi
+    useradd -r -U -M -d "$PANEL_DATA" -s /usr/sbin/nologin hy2-panel || exit 1
+    trap 'cleanup_install "$original" "$running"' EXIT
+    trap 'exit 130' INT TERM
+    umask 077
+    install -d -m 750 -o root -g hy2-panel "$PANEL_DIR" || exit 1
+    install -d -m 700 -o hy2-panel -g hy2-panel "$PANEL_DATA" || exit 1
+    panel_stage install "$PANEL_BIN" || exit 1
+    panel_password || exit 1
+    if [[ $mode == 2 ]]; then
+        panel_self_signed "$host" || { red "自签失败，请检查公网 IPv4"; exit 1; }
+    elif [[ $mode == 3 ]]; then
+        panel_acme "$host" || exit 1
+    fi
+    printf 'HY2_LISTEN=%s:%s\nHY2_TLS=%s\nHY2_HOST=%s\n' "$listen" "$p" "$tls" "$host" > "$PANEL_DIR/panel.env" || exit 1
+    openssl rand -hex 32 > "$PANEL_DIR/stats.secret" || exit 1
+    chown root:hy2-panel "$PANEL_DIR"/* && chmod 640 "$PANEL_DIR"/* || exit 1
+    panel_units || exit 1
+    if ! systemctl enable --now hy2-helper hy2-panel || ! sleep 2 || ! panel_healthy; then
+        red "面板启动失败，请查看 journalctl -u hy2-panel -u hy2-helper"; exit 1
+    fi
+    original=$(mktemp -d "$HY_DIR/.install.XXXXXX") || exit 1
+    ln "$HY_CONF" "$original/config" || exit 1
+    service_active && running=1
+    change_stats add || exit 1
+    trap - EXIT INT TERM
+    rm -rf -- "$original"
+    panel_info
+)
+
+panel_remove(){
+    panel_installed || return 1
+    if systemctl is-active --quiet hy2-panel-upgrade; then red "面板正在更新，请稍后再试"; return 1; fi
+    if [[ -f $HY_CONF ]] && grep -Eiq '^(# hy2-panel begin|[[:space:]]*trafficStats[[:space:]]*:)' "$HY_CONF"; then
+        change_stats remove || return 1
+    fi
+    systemctl stop hy2-panel hy2-helper || return 1
+    panel_cleanup || return 1
+    green "面板及面板数据已卸载"
+}
+
+panel_command(){
+    local action=${1:-}
+    if [[ -z $action ]]; then
+        echo '1. 安装面板  2. 查看访问地址  3. 重置密码  4. 更新面板  5. 卸载面板'
+        read -rp '请选择 [1-5]: ' action || return 1
+    fi
+    case "$action" in
+        1|install) with_config_lock panel_install ;;
+        2|info) panel_info ;;
+        3|reset) panel_installed && panel_password && systemctl restart hy2-panel && green "面板密码已重置，请重新登录" ;;
+        4|update) with_config_lock panel_update ;;
+        5|remove)
+            confirm '卸载面板并清除面板密码、证书和流量历史？节点配置将保留。' || return 0
+            with_config_lock panel_remove ;;
+        *) usage; return 1 ;;
+    esac
+}
+
+with_config_lock() (
+    exec 9>/run/hy2-config.lock || exit 1
+    flock -n 9 || { red "正在修改节点配置，请稍后重试"; exit 1; }
+    "$@"
+)
+
+optional_panel(){
+    if [[ ! -f $PANEL_DIR/panel.env ]] && confirm '现在安装可选个人 Web 面板？'; then
+        panel_install registered
+    fi
 }
 
 # ============================================================================
@@ -782,16 +1162,15 @@ install_hy2_command(){
 # ============================================================================
 
 insthysteria(){
-    check_os
     if [[ -f $HY_CONF ]]; then
-        confirm "检测到已安装 Hysteria 2，重新安装会覆盖现有配置，是否继续？" || return 0
+        confirm "重装会覆盖配置并更换证书指纹，仅升级内核请用 hy2 update。确定重装？" || return 0
         load_state >/dev/null 2>&1    # 用现有参数作为默认值
     fi
 
     # 1) 先收集全部输入，中途 Ctrl+C 不会留下任何改动
     inst_cert_input
     inst_port_config
-    inst_pwd
+    inst_pwd || return 1
     inst_site
     inst_bandwidth
 
@@ -804,13 +1183,13 @@ insthysteria(){
 
     ensure_packages || exit 1
     install_hysteria_binary || exit 1
-    install_hysteria_service
+    install_hysteria_service || exit 1
     apply_sysctl
     gen_cert || exit 1
     ufw_remove_rule_from_old_state
     ufw_apply_rule
-    generate_config
-    systemctl enable "$HY_SERVICE" >/dev/null 2>&1
+    generate_config || exit 1
+    systemctl enable "$HY_SERVICE" >/dev/null 2>&1 || exit 1
 
     trap - INT TERM
 
@@ -819,8 +1198,12 @@ insthysteria(){
         exit 1
     fi
 
-    install_hy2_command
-    generate_client_config
+    generate_client_config || return 1
+    if ! install_hy2_command; then
+        red "服务已安装，但注册命令失败；请从本地脚本运行菜单 6"
+        print_client_config
+        return 1
+    fi
 
     green "======================================================================================"
     green "               Hysteria 2 安装完成，管理命令：${YELLOW}hy2${GREEN}"
@@ -828,6 +1211,7 @@ insthysteria(){
     green "======================================================================================"
     print_client_config
     yellow "提示：如果是云服务器，请在控制台安全组放行 UDP $(port_display)"
+    optional_panel
 }
 
 # 重装时清理旧状态里记录的 ufw 规则
@@ -841,7 +1225,8 @@ ufw_remove_rule_from_old_state(){
 }
 
 unsthysteria(){
-    confirm "确定要彻底卸载 Hysteria 2（删除配置、证书、服务和用户）？" || { yellow "已取消"; return 0; }
+    confirm "确定彻底卸载 Hysteria 2 及面板（删除配置、证书、历史、服务和用户）？" || { yellow "已取消"; return 0; }
+    if [[ -f $PANEL_DIR/panel.env ]]; then panel_remove || return 1; fi
     load_state >/dev/null 2>&1
     systemctl stop "$HY_SERVICE" >/dev/null 2>&1
     systemctl disable "$HY_SERVICE" >/dev/null 2>&1
@@ -867,6 +1252,7 @@ registerhy2(){
 }
 
 unregisterhy2(){
+    if [[ -f $PANEL_DIR/panel.env ]]; then red "面板需要 hy2 命令，请先卸载面板"; return 1; fi
     if [[ -f $HY2_CMD ]]; then rm -f "$HY2_CMD"; green "hy2 命令已卸载"; else yellow "hy2 命令不存在，无需卸载"; fi
 }
 
@@ -887,8 +1273,7 @@ hysteriaswitch(){
 }
 
 apply_and_restart(){
-    generate_config
-    restart_service
+    generate_config && restart_service
 }
 
 changebandwidth(){
@@ -927,13 +1312,14 @@ changeport(){
 
 changepasswd(){
     require_installed || return 1
-    inst_pwd
+    inst_pwd || return 1
     apply_and_restart || return 1
     showconf
 }
 
 change_cert(){
     require_installed || return 1
+    confirm "重新签发将更换 pinSHA256，所有客户端均需重新导入，是否继续？" || return 0
     inst_cert_input
     gen_cert || return 1
     apply_and_restart || return 1
@@ -967,7 +1353,7 @@ changeconf(){
 
 showconf(){
     require_installed || return 1
-    generate_client_config
+    generate_client_config || return 1
     print_client_config
 }
 
@@ -990,7 +1376,12 @@ mask(){ local s="$1"; (( ${#s} <= 6 )) && { echo "******"; return; }; echo "${s:
 
 # 用本机 hysteria 客户端连自己，验证 鉴权 / TLS / 出站 整条链路
 diag_selftest(){
-    local tmpdir sport code cpid
+    local tmpdir sport code cpid pin
+    if ! pin=$(cert_pin); then
+        d_fail "无法读取证书 SHA256，拒绝无指纹自连" "检查证书 $CERT_PATH"
+        return 1
+    fi
+    d_info "pinSHA256：$pin"
     if [[ ! -x $HY_BIN ]] || ! service_active; then
         d_warn "服务未运行，跳过本机自连测试"
         return
@@ -999,15 +1390,16 @@ diag_selftest(){
         d_fail "本机自连失败：UDP $port 上没有 hysteria 在监听" "服务没在配置的端口上运行，查看下方日志"
         return
     fi
-    tmpdir=$(mktemp -d)
+    tmpdir=$(mktemp -d) || return 1
     chmod 700 "$tmpdir"
     sport=$(( (RANDOM % 10000) + 40000 ))
     cat > "$tmpdir/client.yaml" << EOF
 server: 127.0.0.1:$port
 auth: "$auth_pwd"
 tls:
-  sni: $hy_domain
+  sni: "$hy_domain"
   insecure: true
+  pinSHA256: "$pin"
 socks5:
   listen: 127.0.0.1:$sport
 EOF
@@ -1023,7 +1415,9 @@ EOF
         d_ok "本机自连测试通过（鉴权、TLS、服务器出站均正常）"
         DIAG_SELFTEST_OK=1
     else
-        if grep -qi "auth" "$tmpdir/client.log"; then
+        if grep -qiE 'pinSHA256|fingerprint|certificate hash' "$tmpdir/client.log"; then
+            d_fail "本机自连失败：证书指纹不匹配" "检查服务加载的证书，重启服务后重新获取分享链接"
+        elif grep -qi "auth" "$tmpdir/client.log"; then
             d_fail "本机自连失败：鉴权错误" "配置文件与 hy2.env 里的密码可能不一致，用 hy2 → 4 → 2 重新设置密码"
         elif grep -qiE "connect|timeout|refused" "$tmpdir/client.log"; then
             d_fail "本机自连失败：无法连接 127.0.0.1:$port" "服务没有在 UDP $port 上正常监听，查看下方日志"
@@ -1217,7 +1611,7 @@ diagnose(){
     if [[ -z $errs ]]; then
         d_ok "最近日志无报错"
     else
-        echo "$errs" | sed 's/^/    /'
+        printf '    %s\n' "${errs//$'\n'/$'\n    '}"
         grep -qi "address already in use" <<< "$errs" && d_fail "日志：端口已被占用" "停掉占用 UDP $port 的程序，或换端口"
         grep -qiE "permission denied|operation not permitted" <<< "$errs" && d_fail "日志：权限不足" "检查证书/配置权限，容器 VPS 可能不允许写防火墙规则"
         grep -qiE "no such file|failed to load" <<< "$errs" && d_fail "日志：文件缺失或加载失败" "证书或配置文件路径有误，重新生成证书或重装"
@@ -1313,19 +1707,23 @@ menu(){
     echo -e " 6. 单独注册 hy2 命令（强制覆盖）"
     echo -e " 7. 单独卸载 hy2 命令"
     echo -e " ${YELLOW}8. 故障排查 / 查看日志${PLAIN}"
+    echo -e " 9. 个人 Web 面板（安装、查看、重置密码、更新、卸载）"
+    echo -e " 10. 更新 Hysteria 2 内核（保留配置和证书）"
     echo " ------------------------------------------------------------"
     echo -e " 0. 退出脚本"
     echo ""
-    read -rp "请输入选项 [0-8]: " menuInput
+    read -rp "请输入选项 [0-10]: " menuInput
     case $menuInput in
-        1 ) insthysteria ;;
-        2 ) unsthysteria ;;
-        3 ) hysteriaswitch ;;
-        4 ) changeconf ;;
-        5 ) showconf ;;
-        6 ) registerhy2 ;;
-        7 ) unregisterhy2 ;;
+        1 ) with_config_lock insthysteria ;;
+        2 ) with_config_lock unsthysteria ;;
+        3 ) with_config_lock hysteriaswitch ;;
+        4 ) with_config_lock changeconf ;;
+        5 ) with_config_lock showconf ;;
+        6 ) with_config_lock registerhy2 ;;
+        7 ) with_config_lock unregisterhy2 ;;
         8 ) diagmenu ;;
+        9 ) panel_command ;;
+        10 ) with_config_lock update_core ;;
         0 ) exit 0 ;;
         * ) exit 1 ;;
     esac
@@ -1340,18 +1738,23 @@ usage(){
   status     查看服务状态
   restart    重启服务
   show       显示客户端配置 / 分享链接
+  update     更新 Hysteria 2 内核，保留配置与证书
+  panel      管理个人 Web 面板：install | info | reset | update | remove
 EOF
 }
 
 main(){
     check_root
+    check_os
     case "${1:-}" in
-        "" )        check_os; menu ;;
+        "" )        menu ;;
         diag )      diag_with_report ;;
         log|logs )  journalctl -u "$HY_SERVICE" -f ;;
         status )    systemctl status "$HY_SERVICE" --no-pager ;;
-        restart )   restart_service ;;
-        show )      showconf ;;
+        restart )   with_config_lock restart_service ;;
+        show )      with_config_lock showconf ;;
+        update )    with_config_lock update_core ;;
+        panel )     panel_command "${2:-}" ;;
         -h|--help|help ) usage ;;
         * )         usage; exit 1 ;;
     esac
