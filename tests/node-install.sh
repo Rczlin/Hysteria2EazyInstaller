@@ -34,7 +34,7 @@ fixture(){
     AUTH_SOCKET="$work/hy2-auth.socket"
     AUTH_DROPIN="$HY_UNIT.d/50-hy2-auth.conf"
     echo 'existing tuning' > "$HY_SYSCTL"
-    main <<< $'\n' > "$work/welcome"
+    main <<< $'1\n\n\n' > "$work/welcome"
     cp "$PANEL_DIR/stats.secret" "$work/stats"
 }
 fail(){ echo "FAIL: $*" >&2; exit 1; }
@@ -44,10 +44,9 @@ ensure_packages(){ :; }
 chown(){ :; }
 sleep(){ :; }
 journalctl(){ :; }
-menu(){ echo menu; }
 panel_healthy(){ [[ -e $work/panel-running ]]; }
 panel_stage(){ cp /bin/true "$2"; }
-panel_password(){ printf 'unchanged' > "$PANEL_DATA/password"; }
+panel_password(){ [[ $1 == generate ]] || fail 'unexpected password prompt'; initial_password='fixture'; printf 'unchanged' > "$PANEL_DATA/password"; }
 install(){
     [[ ${!#} == "$work/"* ]] || fail 'unsafe install path'
     mkdir -p "${!#}"
@@ -67,6 +66,7 @@ runuser(){
 systemctl(){
     case "$*" in
         'enable --now hy2-helper hy2-panel') touch "$work/panel-running" ;;
+        'is-active --quiet hy2-helper'|'is-active --quiet hy2-panel'|'is-enabled --quiet hy2-helper'|'is-enabled --quiet hy2-panel') [[ -e $work/panel-running ]] ;;
         'is-active --quiet hy2-panel-upgrade') return 1 ;;
         'daemon-reload'|'stop hy2-auth.service') : ;;
         'enable --now hy2-auth.socket') touch "$work/socket" ;;
@@ -114,7 +114,7 @@ fault=none
 fixture generated
 [[ -e $work/panel-running && -f $PANEL_DIR/node.pending && -x $HY2_CMD ]] || fail 'did not install panel first'
 [[ ! -e $HY_BIN && ! -e $HY_DIR && ! -e $work/download ]] || fail 'installed a node before login'
-[[ $(main) == menu ]] || fail 'lost panel management menu'
+[[ $(main <<< 0) == *'重启面板'* ]] || fail 'lost panel management menu'
 grep -q '127.0.0.1:8443' "$work/welcome" || fail 'missing login address'
 request(){ printf '%s\n' "${1:-443}" 25 www.bing.com '' 0 "${2:-}" false; }
 reject(){

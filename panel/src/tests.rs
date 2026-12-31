@@ -18,6 +18,35 @@ fn reject_cross_origin_and_rebound_hosts() {
 }
 
 #[test]
+fn wildcard_tls_accepts_ipv4_only_and_still_requires_matching_origin() {
+    let mut headers = HeaderMap::new();
+    headers.insert("x-hy2", HeaderValue::from_static("1"));
+    for host in [
+        "0.0.0.0",
+        "example.com",
+        "127.0.0.1@10.0.0.1",
+        "239.0.0.1",
+        "[::1]",
+    ] {
+        headers.insert("host", HeaderValue::from_static(host));
+        assert!(!trusted(&headers, Some("0.0.0.0")));
+    }
+    headers.insert("host", HeaderValue::from_static("192.0.2.3:8443"));
+    headers.insert("origin", HeaderValue::from_static("https://192.0.2.3:8443"));
+    assert!(trusted(&headers, Some("0.0.0.0")));
+    assert!(!trusted(&headers, Some("192.0.2.2")));
+    assert!(!trusted(&headers, None));
+    for origin in [
+        "https://example.com",
+        "http://192.0.2.3:8443",
+        "https://192.0.2.3:9443",
+    ] {
+        headers.insert("origin", HeaderValue::from_static(origin));
+        assert!(!trusted(&headers, Some("0.0.0.0")));
+    }
+}
+
+#[test]
 fn reject_injected_or_ambiguous_settings() {
     let mut settings = json!({"port":"30000-40000","hop":5,"sni":"node.example.com","bandwidth":0,"masquerade":"","password":"","reissue":false});
     assert!(helper::validate("config", &settings).is_ok());

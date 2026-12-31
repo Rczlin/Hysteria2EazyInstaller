@@ -77,11 +77,22 @@ fn trusted(h: &HeaderMap, tls_host: Option<&str>) -> bool {
         return false;
     }
     let name = addr.host().trim_matches(['[', ']']);
-    let scheme = match tls_host {
-        Some(expected) if name.eq_ignore_ascii_case(expected) => "https",
-        None if matches!(name, "127.0.0.1" | "localhost" | "::1") => "http",
-        _ => return false,
-    };
+    let scheme =
+        match tls_host {
+            // A wildcard IPv4 listener can sit behind NAT. Accept only literal
+            // addresses here. Named TLS hosts and local HTTP keep their exact rules.
+            Some("0.0.0.0") => {
+                if !addr.host().parse::<std::net::Ipv4Addr>().is_ok_and(|ip| {
+                    !ip.is_unspecified() && !ip.is_broadcast() && !ip.is_multicast()
+                }) {
+                    return false;
+                }
+                "https"
+            }
+            Some(expected) if name.eq_ignore_ascii_case(expected) => "https",
+            None if matches!(name, "127.0.0.1" | "localhost" | "::1") => "http",
+            _ => return false,
+        };
     h.get(header::ORIGIN)
         .is_none_or(|v| v == format!("{scheme}://{host}").as_str())
 }
@@ -213,8 +224,17 @@ async fn serve() -> Result<()> {
             let der = rustls_pemfile::certs(&mut reader)
                 .next()
                 .context("面板证书为空")??;
-            let host = env::var("HY2_HOST")?;
+            let mut host = env::var("HY2_HOST")?;
             ensure!(!host.is_empty(), "缺少面板地址");
+            if env::var("HY2_IP_HOSTS").as_deref() == Ok("1") {
+                ensure!(
+                    address.ip().is_ipv4()
+                        && address.ip().is_unspecified()
+                        && host.parse::<std::net::Ipv4Addr>().is_ok(),
+                    "无效的 IPv4 监听配置"
+                );
+                host = "0.0.0.0".to_owned();
+            }
             (Some(host), format!("{:X}", Sha256::digest(der.as_ref())))
         }
         _ => anyhow::bail!("非本机访问必须启用 HTTPS"),

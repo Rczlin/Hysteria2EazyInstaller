@@ -33,28 +33,13 @@ systemctl(){
         *) fail "unexpected service action $*" ;;
     esac
 }
-certbot(){
-    case $1 in
-        certonly)
-            local lineage="$work/acme/live/$4"
-            mkdir "$lineage" || return 1
-            openssl req -new -x509 -nodes -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
-                -days 5 -subj "/CN=$6" -addext "subjectAltName=DNS:$6" \
-                -keyout "$lineage/privkey.pem" -out "$lineage/fullchain.pem" 2>/dev/null ;;
-        delete)
-            [[ $4 =~ ^hy2-panel(-[0-9a-f]{12})?$ ]] || fail 'deleted unrelated certificate'
-            rm "$work/acme/live/$4/privkey.pem" "$work/acme/live/$4/fullchain.pem"
-            rmdir "$work/acme/live/$4" ;;
-        *) fail 'unexpected certbot action' ;;
-    esac
-}
+certbot(){ fail 'changing bind address must not issue or delete certificates'; }
+curl(){ [[ ${!#} == https://api.ipify.org ]] || fail 'unexpected external lookup'; echo 192.0.2.10; }
 verify_env(){
     [[ $(stat -c %a "$PANEL_DIR/panel.env") == 640 ]] || fail 'unsafe permissions'
     grep -Fxq "HY2_LISTEN=$1" "$PANEL_DIR/panel.env" && grep -Fxq "HY2_HOST=$2" "$PANEL_DIR/panel.env" &&
         grep -Fxq "HY2_TLS=$3" "$PANEL_DIR/panel.env" || fail "incorrect configuration for $1"
-    if [[ $3 == 0 ]]; then
-        [[ ! -e $PANEL_DIR/panel.crt && ! -e $PANEL_DIR/panel.key && ! -e $PANEL_HOOK ]] || fail 'stale HTTPS files'
-    else
+    if [[ $3 == 1 ]]; then
         [[ -s $PANEL_DIR/panel.crt && -s $PANEL_DIR/panel.key ]] || fail 'missing HTTPS files'
     fi
 }
@@ -66,46 +51,49 @@ panel_choose_listener <<< $'\n' >/dev/null
 panel_check_listener_port
 panel_prepare_listener
 verify_env 127.0.0.1:8443 127.0.0.1 0
-change $'1\n7443\ny'
+change $'7443\n1\ny'
 [[ ! -e $work/port ]] || fail 'started a stopped panel'
 verify_env 127.0.0.1:7443 127.0.0.1 0
 [[ $(panel_info) == *'ssh -N -L 7443:127.0.0.1:7443'* ]] || fail 'stale SSH instructions'
 printf '7443' > "$work/port"
-for value in 1023 65536 19998 19999 9999 01234 9xx9; do reject $'1\n'"$value"$'\ny'; done
-reject $'2\n9443\n999.10.2.1\n\ny'
-reject $'2\n9443\n192.0.2.10\n10.0.0.88\ny'
-reject $'3\n9443\nlocalhost\n\ny'
-reject $'3\n9443\nexample..org\n\ny'
-change $'1\n9443\nn'
+for value in 1023 65536 19998 19999 9999 01234 9xx9; do reject "$value"$'\n1\ny'; done
+for value in 3 999.10.2.1 10.0.0.88 localhost example.org; do reject $'9443\n'"$value"$'\ny'; done
+change $'9443\n127.0.0.1\nn'
 verify_env 127.0.0.1:7443 127.0.0.1 0
-change $'2\n\n192.0.2.10\n10.0.0.2\ny'
-verify_env 10.0.0.2:7443 192.0.2.10 1
+change $'\n10.0.0.2\ny'
+verify_env 10.0.0.2:7443 10.0.0.2 1
 pin=$(cert_pin "$PANEL_DIR/panel.crt")
-[[ $(panel_info) == *'https://192.0.2.10:7443/'*"$pin"* ]] || fail 'stale TLS instructions'
-change $'\n9443\n\n\ny'
-verify_env 10.0.0.2:9443 192.0.2.10 1
+[[ $(panel_info) == *'https://10.0.0.2:7443/'*"$pin"* ]] || fail 'stale TLS instructions'
+change $'9443\n\ny'
+verify_env 10.0.0.2:9443 10.0.0.2 1
 [[ $(cert_pin "$PANEL_DIR/panel.crt") == "$pin" ]] || fail 'reissued self-signed certificate for port change'
 touch "$work/fail"
-reject $'3\n8443\nexample.org\n0.0.0.0\ny'
-verify_env 10.0.0.2:9443 192.0.2.10 1
+reject $'8443\n0.0.0.0\ny'
+verify_env 10.0.0.2:9443 10.0.0.2 1
 [[ $(<"$work/port") == 9443 && ! -e $PANEL_HOOK && $(cert_pin "$PANEL_DIR/panel.crt") == "$pin" ]] || fail 'incomplete rollback'
-[[ -z $(ls -A "$work/acme/live") ]] || fail 'orphaned certificate'
-change $'3\n8443\nexample.org\n0.0.0.0\ny'
-verify_env 0.0.0.0:8443 example.org 1
-old_name=$(panel_acme_name)
-[[ -x $PANEL_HOOK && -s $work/acme/live/$old_name/fullchain.pem ]] || fail 'missing ACME hook or certificate'
-sh -n "$PANEL_HOOK"
-change $'\n8444\n\n\ny'
-[[ $(panel_acme_name) == "$old_name" ]] || fail 'reissued ACME certificate for port change'
-touch "$work/fail"
-reject $'1\n7443\ny'
+change $'8443\n2\ny'
+verify_env 0.0.0.0:8443 192.0.2.10 1
+grep -Fxq 'HY2_IP_HOSTS=1' "$PANEL_DIR/panel.env"
+change $'8443\n1\ny'
+verify_env 127.0.0.1:8443 127.0.0.1 0
+(
+    curl(){ return 1; }
+    change $'8443\n0.0.0.0\ny'
+    verify_env 0.0.0.0:8443 10.0.0.2 1
+)
+# The previous release used managed Certbot lineages. Listener edits must
+# preserve existing credentials, renewal scripts and non-listener fields.
+printf '%s\n' 'HY2_LISTEN=0.0.0.0:8443' 'HY2_TLS=1' 'HY2_HOST=example.org' 'HY2_ACME_NAME=hy2-panel-123456abcdef' > "$PANEL_DIR/panel.env"
+panel_renewal_hook > "$PANEL_HOOK"
+cp "$PANEL_HOOK" "$work/hook"
+pin=$(cert_pin "$PANEL_DIR/panel.crt")
+change $'8444\n\ny'
 verify_env 0.0.0.0:8444 example.org 1
-[[ $(panel_acme_name) == "$old_name" ]] || fail 'did not restore hook'
-change $'3\n\nnew.example.org\n\ny'
-new_name=$(panel_acme_name)
-[[ -n $new_name && $new_name != "$old_name" && ! -d $work/acme/live/$old_name ]] || fail 'domain change leaked old certificate'
-# The previous version registered a fixed Certbot name and deploy hook.
-mv "$work/acme/live/$new_name" "$work/acme/live/hy2-panel"
+[[ $(panel_acme_name) == hy2-panel-123456abcdef ]] || fail 'lost ACME name'
+change $'8444\n127.0.0.1\ny'
+verify_env 127.0.0.1:8444 example.org 1
+cmp "$PANEL_HOOK" "$work/hook"
+[[ $(cert_pin "$PANEL_DIR/panel.crt") == "$pin" ]] || fail 'replaced existing domain certificate'
 sed -i '/^HY2_ACME_NAME=/d' "$PANEL_DIR/panel.env"
 cat > "$PANEL_HOOK" <<'LEGACY'
 #!/bin/sh
@@ -118,13 +106,11 @@ mv -f panel.crt.new panel.crt
 mv -f panel.key.new panel.key
 systemctl try-restart hy2-panel.service
 LEGACY
-change $'3\n7443\n\n\ny'
-[[ $(panel_acme_name) == hy2-panel ]] || fail 'legacy hook migration failed'
-change $'1\n8443\ny'
-verify_env 127.0.0.1:8443 127.0.0.1 0
-[[ ! -d $work/acme/live/hy2-panel ]] || fail 'orphaned certificate after selecting SSH'
+
+change $'7443\n0.0.0.0\ny'
+verify_env 0.0.0.0:7443 example.org 1
+[[ $(panel_acme_name) == hy2-panel ]] || fail 'legacy hook was not preserved'
 printf 'custom' > "$PANEL_HOOK"
-reject $'1\n9443\ny'
 panel_cleanup_listener >/dev/null
-[[ $(<"$PANEL_HOOK") == custom && $(<"$PANEL_DIR/stats.secret") == untouched ]] || fail 'changed unrelated files'
+[[ $(<"$PANEL_HOOK") == custom && $(<"$work/port") == 7443 && $(<"$PANEL_DIR/stats.secret") == untouched ]] || fail 'changed unrelated files'
 echo 'Panel listener tests passed'
