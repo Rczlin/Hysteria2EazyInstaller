@@ -6,29 +6,20 @@
 
 推荐使用 [NekoBox](https://github.com/MatsuriDayo/NekoBoxForAndroid/releases)（手机一般选 `arm64-v8a` 版本）。
 
-## 安装与加装
+## 一键安装
 
-以 root 在 Debian amd64 上运行。推荐使用 [最新构建](https://github.com/Rczlin/Hysteria2EazyInstaller/tree/dist)，安装包内含配套脚本和已经嵌入 WebUI 的服务端。新装 HY2 时，在菜单选择安装，完成后按提示加装面板。
-
-```bash
-mkdir -p /root/hy2-install && cd /root/hy2-install || exit 1
-base=https://raw.githubusercontent.com/Rczlin/Hysteria2EazyInstaller/refs/heads/dist
-file=hy2-debian-amd64.tar.gz
-curl -fSLO "$base/$file" && curl -fSLO "$base/$file.sha256" &&
-  sha256sum -c "$file.sha256" && tar -xzf "$file" && bash install.sh
-```
-
-**已有本脚本安装的节点**：把最后一行的 `bash install.sh` 换成 `bash install.sh panel install`，保留原有配置与节点证书。启用本机流量接口需要短暂重启 HY2。面板二进制来自压缩包；安装系统依赖、下载 HY2 核心和申请域名证书仍需联网。
-
-也可仅下载脚本，安装面板时再自动下载并校验二进制。仅有 IPv4 或 IPv6 出口时，可给 `curl` 添加 `-4` 或 `-6`：
+以 root 在 Debian amd64 上运行，打开安装菜单：
 
 ```bash
-curl -fSL https://raw.githubusercontent.com/Rczlin/Hysteria2EazyInstaller/refs/heads/dist/Hy2Installer.sh -o Hy2Installer.sh && bash Hy2Installer.sh
+bash <(curl -fsSL https://raw.githubusercontent.com/Rczlin/Hysteria2EazyInstaller/main/Hy2Installer.sh)
 ```
+
+- **首次安装**：选择 `1. 安装 Hysteria 2`，完成后按提示选择是否安装 Web 面板。
+- **已有本脚本安装的节点**：选择 `9. 个人 Web 面板` → `1. 安装面板`。原配置和节点证书会保留，启用流量统计时 HY2 会短暂重启。
+
+选择安装面板后，脚本会自动下载并校验面板程序。仅有 IPv4 或 IPv6 出口时，可给 `curl` 添加 `-4` 或 `-6`。
 
 ### 面板访问
-
-安装脚本从 `dist` 下载 `hy2-panel-linux-amd64` 并核对 `.sha256`。如果刚发布时缓存尚未同步导致校验失败，请稍后重试，不要跳过校验。
 
 | 模式 | 访问方式 |
 | --- | --- |
@@ -99,10 +90,4 @@ cargo build --locked --manifest-path panel/Cargo.toml --release --target x86_64-
 bash scripts/package.sh
 ```
 
-将 `release/hy2-debian-amd64.tar.gz` 和校验文件复制到服务器，校验、解压后按上面的方式安装。如果只复制 `hy2-panel-linux-amd64` 和同版本的 `Hy2Installer.sh`，已有 HY2 节点时执行：
-
-```sh
-HY2_PANEL_BIN="$PWD/hy2-panel-linux-amd64" bash Hy2Installer.sh panel install
-```
-
-只使用自己构建或已独立核验的本地程序。
+构建产物和 SHA-256 校验文件位于 `release/` 目录。
