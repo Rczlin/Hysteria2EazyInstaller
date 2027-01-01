@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { recentSamples, recentUsage } from '../src/lib/traffic.ts'
+import { recentUsage } from '../src/lib/traffic.ts'
+import { localTime, selectedRange } from '../src/lib/plot-window.ts'
 
 test('the week ends on the server UTC date and preserves missing dates across years', () => {
   const week = recentUsage({
@@ -24,10 +25,14 @@ test('a missing Date header can use a fresh sample and unavailable data is not z
   assert.equal(recentUsage({ ...data, available: false, today: 0 })[6].bytes, undefined)
 })
 
-test('chart windows use timestamps, including the start boundary, without filling outages', () => {
-  const samples = [4, 186, 300, 305, 306, 345, 366].map(time => ({ time, up: 0, down: 0 }))
-  assert.deepEqual(recentSamples(samples, 1), samples.slice(4))
-  assert.deepEqual(recentSamples(samples, 3), samples.slice(1))
-  assert.deepEqual(recentSamples(samples, 6), samples.slice(1))
-  assert.deepEqual(recentSamples([], 1), [])
+test('local time filtering preserves seconds across midnight and respects the server window', () => {
+  const end = new Date(2027, 0, 1, 0, 0, 2).getTime() / 1000
+  const start = end - 5
+  assert.equal(localTime(start), '2026-12-31T23:59:57')
+  assert.deepEqual(selectedRange(localTime(start), localTime(end), end), { start, end })
+  assert.deepEqual(selectedRange(localTime(end - 15552000), localTime(end), end), { start: end - 15552000, end })
+  for (const [a, b] of [[end, start], [end - 4, end], [end - 15552001, end], [start, end + 1]]) {
+    assert.equal(selectedRange(localTime(a), localTime(b), end), undefined)
+  }
+  assert.equal(selectedRange('', localTime(end), end), undefined)
 })

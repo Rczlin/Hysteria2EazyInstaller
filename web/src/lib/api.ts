@@ -24,10 +24,15 @@ export type LoginEvent = {
 }
 export type LoginAudit = { now: number; days: number; events: LoginEvent[]; truncated: boolean; degraded: boolean }
 export type Traffic = {
+  now: number
   available: boolean; online: number; today: number; month: number; total: number
   serverTime?: number
   live: Point[]; days: (Rates & { date: string })[]
 } & Rates
+export type TrafficRange = { start: number; end: number }
+export type HistoryPage = {
+  now: number; points: Point[]; step: number; domains: string[]; more: boolean; domainsAvailable: boolean
+}
 export type Service = 'start' | 'stop' | 'restart' | 'backup' | 'restore' | 'update-core'
 type ReadAPI = {
   devices: { managed: boolean; devices: Device[] }
@@ -110,6 +115,24 @@ export function checkUpdates() {
   return request<Updates>('updates')
 }
 
+export function useHistory(range: TrafficRange, live: boolean, after: string) {
+  const { start, end } = range
+  const span = end - start
+  // A moving live window must not cancel a slow request on every traffic tick.
+  const until = live ? undefined : end
+  const fetchData = useCallback(async (signal: AbortSignal) => {
+    const body = until === undefined ? { live: span } : { start: until - span, end: until, after }
+    const page = await request<HistoryPage>('traffic-history', body, signal)
+    const end = until ?? page.now
+    return { start: end - span, end, page, after, live }
+  }, [until, span, after, live])
+  const state = useData(fetchData, live ? 5000 : 0, live ? 0 : 150)
+  const data = state.data
+  const current = data && data.live === live && data.after === after && data.end - data.start === span
+    && (live || data.end === end)
+  return { ...state, current: !!current }
+}
+
 export function message(error: unknown) {
   return error instanceof Error ? error.message : '操作失败，请重试。'
 }
@@ -126,7 +149,7 @@ export function useShare(id?: string) {
   return useData(fetchData, 0)
 }
 
-function useData<T>(fetchData: (signal: AbortSignal) => Promise<T>, interval: number) {
+function useData<T>(fetchData: (signal: AbortSignal) => Promise<T>, interval: number, debounce = 0) {
   const [revision, setRevision] = useState(0)
   const [data, setData] = useState<T>()
   const [error, setError] = useState('')
@@ -153,9 +176,15 @@ function useData<T>(fetchData: (signal: AbortSignal) => Promise<T>, interval: nu
         if (!signal.aborted) setPending(false)
       }
     }
+    if (debounce) {
+      setPending(true)
+      setError('')
+      const timer = window.setTimeout(load, debounce)
+      return () => { window.clearTimeout(timer); controller.abort() }
+    }
     void load()
     return () => controller.abort()
-  }, [fetchData, revision])
+  }, [fetchData, revision, debounce])
 
   useEffect(() => {
     if (pending || !interval) return

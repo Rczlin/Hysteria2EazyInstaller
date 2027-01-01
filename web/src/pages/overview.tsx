@@ -8,8 +8,9 @@ import type { PageProps } from '@/app/routes'
 import { post, useAction, useQuery, type Status, type Traffic } from '@/lib/api'
 import { panelConnection } from '@/lib/connection'
 import { sourceGroups } from '@/lib/sources'
-import { format, quantity, recentSamples, recentUsage } from '@/lib/traffic'
-import { directions, RateChart, sampleClock, type Direction } from '@/components/rate-chart'
+import { format, quantity, recentUsage } from '@/lib/traffic'
+import { directions, sampleClock, type Direction } from '@/components/rate-chart'
+import { TrafficHistory } from '@/components/traffic-history'
 import { ShareDialog } from '@/components/share'
 import { Callout, CopyButton, Loading, NodeStatus, Spinner } from '@/components/shared'
 import { Badge } from '@/components/ui/badge'
@@ -18,7 +19,6 @@ import { Card, CardBody, CardFooter, CardHeader } from '@/components/ui/card'
 import { Menu, MenuContent, MenuItem, MenuTrigger } from '@/components/ui/menu'
 import { DataList, Metric } from '@/components/ui/metric'
 import { PageHeader, Toolbar } from '@/components/ui/page'
-import { Segmented } from '@/components/ui/segmented'
 import { Skeleton } from '@/components/ui/skeleton'
 
 const controls = [
@@ -26,7 +26,6 @@ const controls = [
   { key: 'restart', name: '重启', icon: RotateCw, hint: '已有连接将短暂中断，客户端可能需要重新连接。' },
   { key: 'stop', name: '停止', icon: Square, hint: '所有客户端将断开连接，手动启动前无法使用节点。' },
 ] as const
-const durations = [1, 3, 6].map(value => ({ value, label: `${value} 分钟` }))
 const totals = [['today', '今日'], ['month', '本月'], ['total', '累计']] as const
 
 type OverviewProps = PageProps['overview']
@@ -77,10 +76,8 @@ function NodeHeader({ status: { data, error, refresh, pending }, confirm, interr
 }
 
 function LiveMonitor({ data, stopped, unrecognized }: { data: Traffic; stopped: boolean; unrecognized?: number }) {
-  const [minutes, setMinutes] = useState(6)
   const [hidden, setHidden] = useState<Direction>()
-  const points = useMemo(() => recentSamples(data.live, minutes), [data.live, minutes])
-  const latest = points.at(-1)
+  const latest = data.live.at(-1)
   // The last sample can arrive after systemd has stopped the node.
   const available = !stopped && data.available
   const hasTotals = available || data.days.length > 0
@@ -92,7 +89,6 @@ function LiveMonitor({ data, stopped, unrecognized }: { data: Traffic; stopped: 
           <i className={key} />{label}
         </button>)}
       </div>
-      <Segmented label="实时图表时长" options={durations} value={minutes} onChange={setMinutes} />
     </>} />
     <CardBody className="live-readings">
       {directions.map(({ key, label, icon: Icon }) => {
@@ -106,14 +102,14 @@ function LiveMonitor({ data, stopped, unrecognized }: { data: Traffic; stopped: 
         </a>
       } />
     </CardBody>
-    <RateChart points={points} hidden={hidden} available={available} stopped={stopped} />
+    <TrafficHistory now={data.now + 1} hidden={hidden} />
     <CardFooter className="usage-totals">
       {totals.map(([key, label]) => {
         const [value, unit] = hasTotals ? quantity(data[key]) : ['—']
         return <Metric key={key} label={label} value={value} unit={unit} />
       })}
       <p className="sample-time">
-        {available ? '每 3 秒刷新' : stopped ? '采样已暂停' : '等待采样'}
+        {available ? '每 5 秒刷新' : stopped ? '采样已暂停' : '等待采样'}
         {available && latest && <> · 最近采样 <time>{sampleClock.format(latest.time * 1000)}</time></>}
       </p>
     </CardFooter>
@@ -188,7 +184,7 @@ function NodeDetails({ data }: { data?: Status }) {
 }
 
 export default function Overview({ status, confirm }: OverviewProps) {
-  const traffic = useQuery('traffic', 3000)
+  const traffic = useQuery('traffic', 5000)
   const sources = useQuery('sources', 60000)
   const unrecognized = useMemo(() => sources.data && sourceGroups(sources.data, 168)
     .reduce((count, row) => row.state === 'unknown' ? count + 1 : count, 0), [sources.data])

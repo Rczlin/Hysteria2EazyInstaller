@@ -1,4 +1,4 @@
-import type { Point, Traffic } from './api'
+import type { Traffic } from './api'
 
 // Sparse UTC history contains only dates with recorded transfers. Keep gaps at
 // their calendar positions and distinguish missing records from a measured zero.
@@ -12,11 +12,6 @@ export function recentUsage(data: Traffic) {
     const bytes = today && hasTotals ? data.today : totals.get(date)
     return { date, today, bytes }
   })
-}
-
-export function recentSamples(points: Point[], minutes: number) {
-  const end = points.at(-1)?.time
-  return end === undefined ? [] : points.filter(point => point.time >= end - minutes * 60)
 }
 
 export function summarizeDays(history: Traffic['days'], limit: number) {
@@ -59,15 +54,6 @@ export function rateScale(peak: number) {
     max: 4 * step * factor,
     labels: [4, 3, 2, 1, 0].map(i => i ? Number((step * i).toFixed(2)) + ' ' + units[index] + '/s' : '0'),
   }
-}
-
-export function splitSamples(points: Point[]) {
-  const groups: Point[][] = []
-  points.forEach((point, i) => {
-    if (!i || point.time - points[i - 1].time > 9) groups.push([])
-    groups[groups.length - 1].push(point)
-  })
-  return groups
 }
 
 // systemd prints a local timestamp. Only use zones with an unambiguous offset.

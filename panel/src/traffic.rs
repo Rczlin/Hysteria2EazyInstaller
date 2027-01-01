@@ -1,4 +1,6 @@
-use std::collections::{BTreeMap, HashMap, VecDeque};
+mod history;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, RwLock, Weak};
 use std::time::{Duration, Instant};
@@ -7,7 +9,7 @@ use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use reqwest::header::{AUTHORIZATION, HeaderValue};
 use reqwest::{Client, StatusCode};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
@@ -15,13 +17,64 @@ const SECRET_PATH: &str = "/etc/hy2-panel/stats.secret";
 const DATABASE_PATH: &str = "/var/lib/hy2-panel/traffic.db";
 const TRAFFIC_URL: &str = "http://127.0.0.1:19999/traffic";
 const ONLINE_URL: &str = "http://127.0.0.1:19999/online";
+const STREAMS_URL: &str = "http://127.0.0.1:19999/dump/streams";
 const KICK_URL: &str = "http://127.0.0.1:19999/kick";
-const SAMPLE_INTERVAL: Duration = Duration::from_secs(3);
+const SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
 const SAVE_INTERVAL: Duration = Duration::from_secs(30);
 const STALE_AFTER: Duration = Duration::from_secs(12);
 const LIVE_SECONDS: i64 = 360;
-const LIVE_POINTS: usize = 120;
+const LIVE_POINTS: usize = LIVE_SECONDS as usize / SAMPLE_INTERVAL.as_secs() as usize + 1;
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+
+#[derive(Deserialize)]
+struct HistoryRange {
+    start: i64,
+    end: i64,
+    #[serde(default)]
+    after: String,
+}
+
+impl HistoryRange {
+    fn parse(data: Value, now: i64) -> Result<Self, crate::ApiError> {
+        if let Some(span) = data.get("live").and_then(Value::as_i64) {
+            if !(5..=360).contains(&span) {
+                return Err(crate::invalid("无效的实时图表时长"));
+            }
+            return Ok(Self {
+                start: now - span,
+                end: now,
+                after: String::new(),
+            });
+        }
+        let mut range: Self =
+            serde_json::from_value(data).map_err(|_| crate::invalid("无效的流量查询参数"))?;
+        if range.end.saturating_sub(range.start) > history::RETENTION_SECONDS
+            || range.after.len() > 253
+        {
+            return Err(crate::invalid("请查询最近 180 天内的流量"));
+        }
+        // The rolling window can advance between selecting a preset and receiving it.
+        range.start = range.start.max(now - history::RETENTION_SECONDS);
+        range.end = range.end.min(now);
+        if range.start >= range.end {
+            return Err(crate::invalid("请选择最近 180 天内的有效时段"));
+        }
+        Ok(range)
+    }
+}
+
+pub(crate) async fn history_range(data: Value) -> Result<Value, crate::ApiError> {
+    let now = Utc::now().timestamp() + 1;
+    let range = HistoryRange::parse(data, now)?;
+    tokio::task::spawn_blocking(move || -> Result<Value> {
+        let db = Connection::open_with_flags(DATABASE_PATH, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        db.busy_timeout(Duration::from_millis(250))?;
+        history::query(&db, range.start, range.end, &range.after, now)
+    })
+    .await
+    .map_err(crate::internal)?
+    .map_err(crate::internal)
+}
 
 /// A cheap, clonable handle. Snapshots never perform network or database I/O.
 #[derive(Clone)]
@@ -125,7 +178,7 @@ struct State {
     baseline: Option<HashMap<String, Counters>>,
     invocation: Option<String>,
     last_sample: Option<Instant>,
-    rates: Option<(f64, f64)>,
+    rates: Option<(f64, f64, f64)>, // up/s, down/s, elapsed seconds
     online: u64,
     connections: HashMap<String, u64>,
     by_credential: HashMap<String, Usage>,
@@ -207,9 +260,9 @@ impl State {
             .filter(|elapsed| !elapsed.is_zero() && *elapsed <= STALE_AFTER)
             .map(|elapsed| {
                 let seconds = elapsed.as_secs_f64();
-                (up as f64 / seconds, down as f64 / seconds)
+                (up as f64 / seconds, down as f64 / seconds, seconds)
             });
-        if let Some((up, down)) = self.rates {
+        if let Some((up, down, _)) = self.rates {
             let time = now.timestamp();
             // A backwards wall-clock correction must not make the plot loop.
             if self.live.back().is_some_and(|point| point.time >= time) {
@@ -261,7 +314,8 @@ impl State {
     fn snapshot(&self, now: DateTime<Utc>, tick: Instant) -> Value {
         let available = self.available(tick);
         let (up, down) = if available {
-            self.rates.unwrap()
+            let (up, down, _) = self.rates.unwrap();
+            (up, down)
         } else {
             (0.0, 0.0)
         };
@@ -290,6 +344,7 @@ impl State {
             })
             .collect();
         json!({
+            "now": now.timestamp(),
             "available": available,
             "online": if available { self.online } else { 0 },
             "up": up,
@@ -355,6 +410,7 @@ impl Store {
              PRAGMA user_version=1;
              COMMIT;",
         )?;
+        history::init(&connection)?;
         Ok(Self { connection })
     }
 
@@ -557,11 +613,41 @@ pub async fn kick(id: &str) -> Result<()> {
     Ok(())
 }
 
-async fn sample(client: &Client) -> Result<Sample> {
-    let secret = stats_secret().await?;
+#[derive(Deserialize)]
+struct StreamDump {
+    streams: Vec<StreamTarget>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct StreamTarget {
+    req_addr: String,
+    hooked_req_addr: String,
+}
+
+impl StreamDump {
+    fn domains(self) -> BTreeSet<String> {
+        fn host(address: &str) -> Option<&str> {
+            let (name, port) = address.rsplit_once(':')?;
+            port.parse::<u16>().ok()?;
+            let name = name.strip_suffix('.').unwrap_or(name);
+            crate::access::domain(name).then_some(name)
+        }
+        self.streams
+            .into_iter()
+            .filter_map(|stream| {
+                host(&stream.hooked_req_addr)
+                    .or_else(|| host(&stream.req_addr))
+                    .map(str::to_ascii_lowercase)
+            })
+            .collect()
+    }
+}
+
+async fn sample(client: &Client, secret: &HeaderValue) -> Result<Sample> {
     let (traffic, online) = tokio::try_join!(
-        get_json::<HashMap<String, Counters>>(client, TRAFFIC_URL, &secret),
-        get_json::<HashMap<String, u64>>(client, ONLINE_URL, &secret),
+        get_json::<HashMap<String, Counters>>(client, TRAFFIC_URL, secret),
+        get_json::<HashMap<String, u64>>(client, ONLINE_URL, secret),
     )?;
     Sample::new(traffic, online)
 }
@@ -596,18 +682,27 @@ async fn collect(shared: Weak<RwLock<State>>) {
             return;
         }
     };
-    let mut interval = tokio::time::interval(SAMPLE_INTERVAL);
+    let period = SAMPLE_INTERVAL.as_secs() as i64;
+    let delay = period * 1000 - Utc::now().timestamp_millis().rem_euclid(period * 1000);
+    let first = tokio::time::Instant::now() + Duration::from_millis(delay as u64);
+    let mut interval = tokio::time::interval_at(first, SAMPLE_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut next_save = Instant::now();
     let mut sampling_failed = false;
     let mut storage_failed = false;
+    let mut history_failed = false;
     loop {
         interval.tick().await;
         let Some(state) = shared.upgrade() else {
             return;
         };
-        // A fresh panel can be running long before the first node exists.
-        if Path::new("/etc/hy2-panel/node.pending").exists() {
+        let now = Utc::now();
+        // A tick may fire just before the wall-clock boundary. Round to the
+        // scheduled slot rather than assigning two readings to the same slot.
+        let slot = (now.timestamp_millis() + period * 500).div_euclid(period * 1000) * period;
+        let pending = Path::new("/etc/hy2-panel/node.pending").exists();
+        // Keep expiring history when the node is stopped or awaiting installation.
+        if pending && slot % 60 != 0 {
             continue;
         }
         // systemd exposes a unique, unprivileged invocation ID for each activation.
@@ -617,13 +712,35 @@ async fn collect(shared: Weak<RwLock<State>>) {
                 .await
                 .ok()
                 .and_then(|v| v.into_os_string().into_string().ok());
-        match sample(&client).await {
-            Ok(sample) => {
+        // Stream inspection is optional. Its failure or latency must not change
+        // counter deltas, the elapsed time used for rates or node availability.
+        let (result, tick, domains) = if pending {
+            (Ok(None), Instant::now(), None)
+        } else {
+            match stats_secret().await {
+                Ok(secret) => {
+                    let ((sample, tick), streams) = tokio::join!(
+                        async { (sample(&client, &secret).await, Instant::now()) },
+                        get_json::<StreamDump>(&client, STREAMS_URL, &secret),
+                    );
+                    (
+                        sample.map(Some),
+                        tick,
+                        streams.ok().map(StreamDump::domains),
+                    )
+                }
+                Err(error) => (Err(error), Instant::now(), None),
+            }
+        };
+        let rates = match result {
+            Ok(Some(sample)) => {
                 let mut state = state.write().expect("traffic state lock poisoned");
                 state.set_invocation(invocation);
-                state.record(Utc::now(), Instant::now(), sample);
+                state.record(now, tick, sample);
                 sampling_failed = false;
+                state.rates
             }
+            Ok(None) => None,
             Err(error) => {
                 state
                     .write()
@@ -633,22 +750,30 @@ async fn collect(shared: Weak<RwLock<State>>) {
                     eprintln!("traffic statistics unavailable: {error:#}");
                 }
                 sampling_failed = true;
+                None
             }
-        }
-        if Instant::now() < next_save {
-            continue;
-        }
+        };
+        let save_totals = Instant::now() >= next_save;
         let save_state = state.clone();
         // SQLite work never blocks the Tokio executor. A read lock permits
         // concurrent API snapshots while the transaction is being committed.
         let saved = tokio::task::spawn_blocking(move || {
-            let result = store.save(&save_state.read().expect("traffic state lock poisoned"));
-            (store, result)
+            let recorded = history::record(&mut store.connection, slot, rates, domains.as_ref());
+            let result = save_totals
+                .then(|| store.save(&save_state.read().expect("traffic state lock poisoned")));
+            (store, recorded, result)
         })
         .await;
         match saved {
-            Ok((returned_store, result)) => {
+            Ok((returned_store, recorded, result)) => {
                 store = returned_store;
+                if let Err(error) = &recorded
+                    && !history_failed
+                {
+                    eprintln!("traffic sample storage failed: {error:#}");
+                }
+                history_failed = recorded.is_err();
+                let Some(result) = result else { continue };
                 let mut state = state.write().expect("traffic state lock poisoned");
                 match result {
                     Ok(()) => {
@@ -680,6 +805,45 @@ async fn collect(shared: Weak<RwLock<State>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stream_targets_keep_only_unique_dns_names() {
+        let dump: StreamDump = serde_json::from_value(json!({"streams": [
+            {"req_addr":"203.0.113.3:443", "hooked_req_addr":"CDN.Example.org.:443", "auth":"secret"},
+            {"req_addr":"cdn.example.org:80", "hooked_req_addr":""},
+            {"req_addr":"www.example.org:443", "hooked_req_addr":"[2001:db8::1]:443"},
+            {"req_addr":"tracker.example.org:443", "hooked_req_addr":"actual.example.org:443"},
+            {"req_addr":"203.0.113.3:443"}, {"req_addr":"[2001:db8::1]:443"},
+            {"req_addr":"https://example.org/private:443"}, {"req_addr":"user@x.example.org:80"},
+            {"req_addr":"localhost:80"}, {"req_addr":"x.example.org:bogus"}, {}
+        ]})).unwrap();
+        assert_eq!(
+            dump.domains(),
+            BTreeSet::from([
+                "actual.example.org".to_owned(),
+                "cdn.example.org".to_owned(),
+                "www.example.org".to_owned()
+            ])
+        );
+    }
+
+    #[test]
+    fn history_bounds_accept_five_seconds_and_limit_the_rolling_window() {
+        let now = 20_000_000;
+        let live = HistoryRange::parse(json!({"live":360}), now).unwrap();
+        assert_eq!((live.start, live.end), (19_999_640, now));
+        assert!(HistoryRange::parse(json!({"live":-5}), now).is_err());
+        let bounds = |start: i64, end: i64| {
+            HistoryRange::parse(json!({"start":start,"end":end}), now).map(|r| (r.start, r.end))
+        };
+        assert_eq!(bounds(19_999_995, now).unwrap(), (19_999_995, now));
+        assert_eq!(bounds(4_448_000, now).unwrap(), (4_448_000, now));
+        assert_eq!(bounds(4_447_995, now - 5).unwrap(), (4_448_000, now - 5));
+        assert!(bounds(4_447_999, now).is_err());
+        assert!(bounds(now, now - 1).is_err());
+        assert!(bounds(i64::MIN, i64::MAX).is_err());
+        assert!(bounds(now + 5, now + 10).is_err());
+    }
 
     fn wall(value: &str) -> DateTime<Utc> {
         DateTime::parse_from_rfc3339(value)

@@ -164,6 +164,7 @@ async fn write_api(
         return Err(denied());
     }
     match op.as_str() {
+        "traffic-history" => Ok(Json(traffic::history_range(data).await?).into_response()),
         "source" => Ok(Json(sources::mark(data).await?).into_response()),
         "device" => Ok(Json(devices::edit(&p.traffic, data).await?).into_response()),
         "device-share" => Ok(Json(devices::share(data).await?).into_response()),

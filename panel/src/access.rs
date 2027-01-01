@@ -17,7 +17,7 @@ pub struct Request {
     pub tunneled: bool,
 }
 
-fn domain(name: &str) -> bool {
+pub(crate) fn domain(name: &str) -> bool {
     name.len() <= 253
         && name
             .rsplit_once('.')

@@ -1,0 +1,7 @@
+.history-plot:has(.plot-times[data-two-rows='true']) { padding-bottom: 42px; }
+.history-plot .plot-times time { display: block; }
+.history-plot .plot-times span:not(:first-child, :last-child) { text-align: center; }
+.history-plot .plot-times span:last-child { text-align: right; }
+.history-plot .plot-surface[data-panning='true'] { cursor: grabbing; }
+.history-plot .plot-surface[data-panning='true'] svg { clip-path: inset(-4px 0); }
+.history-plot .idle-label { text-align: center; text-wrap: balance; }

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { uptime, splitSamples, rateScale, summarizeDays } from '../src/lib/traffic.ts'
+import { uptime, rateScale, summarizeDays } from '../src/lib/traffic.ts'
 
 test('service uptime uses the server clock, never the browser timezone', () => {
   const now = Date.parse('2027-01-01T03:25:40Z')
@@ -11,12 +11,6 @@ test('service uptime uses the server clock, never the browser timezone', () => {
   for (const time of ['', 'n/a', 'Fri 2027-01-01 11:00:00 CST', '2027-01-02T10:00:00Z']) {
     assert.equal(uptime(time, now), undefined)
   }
-})
-
-test('charts do not connect across missing samples', () => {
-  const points = [3, 6, 15, 25, 28, 44].map(time => ({ time, up: 0, down: 0 }))
-  assert.deepEqual(splitSamples(points), [points.slice(0, 3), points.slice(3, 5), points.slice(5)])
-  assert.deepEqual(splitSamples([]), [])
 })
 
 test('a traffic selection only includes the requested records, newest first', () => {
