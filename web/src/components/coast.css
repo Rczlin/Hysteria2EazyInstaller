@@ -1,0 +1,60 @@
+.coast {
+  --sky: color-mix(in srgb, var(--up) 24%, var(--surface-2));
+  --horizon: var(--accent-soft);
+  --deep: color-mix(in srgb, var(--up) 55%, var(--accent));
+  --tide: color-mix(in srgb, var(--accent) 62%, var(--surface-2));
+  --foam: var(--surface);
+  --ridge: color-mix(in srgb, var(--up) 40%, var(--border-strong));
+  --gull: var(--fg-muted);
+  --rock: color-mix(in srgb, var(--term-bg) 75%, var(--up));
+  --slate: color-mix(in srgb, var(--up) 25%, var(--fg-muted));
+  --grass: color-mix(in srgb, var(--success) 60%, var(--accent));
+  --leaf: color-mix(in srgb, var(--grass) 56%, var(--term-fg));
+  --pine: color-mix(in srgb, var(--term-bg) 40%, var(--grass));
+  --sun: color-mix(in srgb, var(--term-warn) 48%, var(--foam));
+  --roof: color-mix(in srgb, var(--danger) 68%, var(--warning));
+  --anchor: 78%;
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  z-index: -1;
+  pointer-events: none;
+  background: var(--sky);
+}
+.coast svg {
+  position: absolute;
+  left: var(--anchor);
+  bottom: 0;
+  height: 100%;
+  width: auto;
+  max-width: none;
+  overflow: visible;
+  transform: translateX(-75%);
+}
+.coast::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(to top, var(--bg), transparent 30%),
+    linear-gradient(95deg, var(--bg) 14%, color-mix(in srgb, var(--bg) 88%, transparent) 38%, transparent 70%);
+}
+.coast .stars { display: none; }
+.coast .beacon { animation: light-up .7s ease-out; }
+@keyframes light-up { from { opacity: 0; } }
+:root[data-theme='dark'] .coast {
+  --sky: color-mix(in srgb, var(--up) 10%, var(--bg));
+  --horizon: color-mix(in srgb, var(--up) 50%, var(--surface-2));
+  --deep: color-mix(in srgb, var(--up) 34%, var(--surface));
+  --tide: color-mix(in srgb, var(--accent) 34%, var(--surface));
+  --foam: var(--fg);
+  --ridge: var(--border-strong);
+  --gull: var(--fg-subtle);
+}
+:root[data-theme='dark'] .coast .stars { display: inline; }
+:root[data-theme='dark'] .coast .clouds { opacity: .06; }
+:root[data-theme='dark'] .coast .shore { filter: saturate(.75) brightness(.65); }
+.login-banner .coast { --anchor: 68%; }
+.login-banner .coast::after { background: linear-gradient(to top, var(--surface), transparent 25%); }
+@media (forced-colors: active) {
+  .coast { forced-color-adjust: none; }
+}

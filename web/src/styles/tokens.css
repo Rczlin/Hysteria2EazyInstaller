@@ -1,0 +1,100 @@
+/* HY2 控制台设计令牌。
+   约定：:root 为浅色，:root[data-theme='dark'] 为深色；main.tsx 始终把 data-theme 解析成 light 或 dark。
+   页面与组件只允许引用这里的变量，不得写死颜色（终端配色、图表系列色除外）。
+   浅色与深色的 --fg-muted / --fg-subtle / --accent / --danger / --warning 均已按 WCAG AA（4.5:1）核对过。 */
+:root {
+  color-scheme: light;
+
+  /* 表面：页面 → 卡片 → 抬升（悬停、表头、分段控件轨道）→ 按下 */
+  --bg: #f3f5f7;
+  --surface: #ffffff;
+  --surface-2: #edf1f4;
+  --surface-3: #e2e8ed;
+  --border: #dde4ea;
+  --border-strong: #c3ced8;
+
+  /* 文本 */
+  --fg: #0e1a24;
+  --fg-muted: #516579;
+  --fg-subtle: #667788;
+
+  /* 品牌与语义 */
+  --accent: #08776b;
+  --accent-fg: #ffffff;
+  --accent-soft: #dff3f0;
+  --down: #08776b; /* 下载系列 */
+  --up: #2f6fde; /* 上传系列 */
+  --success: #1a7f37;
+  --warning: #9a6700;
+  --warning-soft: #fff4d6;
+  --danger: #cf222e;
+  --danger-soft: #ffe9ea;
+
+  /* 终端（日志、诊断报告、配置预览） */
+  --term-bg: #0d1620;
+  --term-fg: #d5e2ee;
+  --term-warn: #ffcf85;
+  --term-error: #ff909f;
+
+  /* 形状：卡片 10 / 控件 8 / 徽标 6 */
+  --radius-card: 10px;
+  --radius-control: 8px;
+  --radius-badge: 6px;
+  --radius-pill: 999px;
+
+  /* 间距 */
+  --pad-card: clamp(16px, 1.4vw, 20px);
+  --gap: 16px;
+  --gap-tight: 12px;
+
+  /* 布局 */
+  --sidebar-w: 232px;
+  --topbar-h: 56px;
+  --tabbar-h: 60px;
+  --page-max: 1280px;
+
+  /* 字体：Manrope 已内嵌，中文走系统字体；数字一律 tabular-nums */
+  --font-sans: Manrope, 'PingFang SC', 'Microsoft YaHei UI', 'Noto Sans CJK SC', system-ui, sans-serif;
+  --font-mono: ui-monospace, 'SFMono-Regular', Consolas, 'Liberation Mono', monospace;
+  --text-metric-lg: 1.75rem;
+  --text-metric: 1.25rem;
+  --text-body: 0.875rem;
+  --text-label: 0.75rem;
+
+  /* 仅浮层（对话框、菜单、toast）使用阴影；卡片只用 1px 边框 */
+  --shadow-overlay: 0 16px 48px -12px rgb(8 20 32 / 0.28);
+  --ring: 2px solid var(--accent);
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+
+  --bg: #0a1016;
+  --surface: #111a23;
+  --surface-2: #17222d;
+  --surface-3: #1f2d3a;
+  --border: #1e2c39;
+  --border-strong: #2e4253;
+
+  --fg: #e6edf3;
+  --fg-muted: #93a6b7;
+  --fg-subtle: #7d90a2;
+
+  --accent: #34d6c2;
+  --accent-fg: #04211d;
+  --accent-soft: #10302f;
+  --down: #34d6c2;
+  --up: #7aa7ff;
+  --success: #3fb950;
+  --warning: #e3a008;
+  --warning-soft: #2c2208;
+  --danger: #f85149;
+  --danger-soft: #2d1214;
+
+  --term-bg: #0b131b;
+  --term-fg: #d5e2ee;
+  --term-warn: #ffcf85;
+  --term-error: #ff909f;
+
+  --shadow-overlay: 0 16px 48px -12px rgb(0 0 0 / 0.6);
+}

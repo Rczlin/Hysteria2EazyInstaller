@@ -3,21 +3,21 @@ import { cva, type VariantProps } from 'class-variance-authority'
 import { cn } from '@/lib/utils'
 
 const buttonVariants = cva(
-  'inline-flex shrink-0 items-center justify-center gap-2 rounded-lg text-sm font-medium whitespace-nowrap transition-colors disabled:pointer-events-none disabled:opacity-50 [&_svg]:pointer-events-none [&_svg:not([class*=size-])]:size-4 [&_svg]:shrink-0',
+  'inline-flex max-w-full items-center justify-center gap-2 rounded-(--radius-control) text-sm font-semibold transition-colors disabled:pointer-events-none disabled:opacity-50 [&_svg]:pointer-events-none',
   {
     variants: {
       variant: {
-        default: 'bg-primary text-primary-foreground hover:bg-primary/90',
-        destructive: 'bg-destructive text-white hover:bg-destructive/90',
-        outline: 'border border-input bg-card hover:bg-accent hover:text-accent-foreground',
-        secondary: 'bg-accent text-accent-foreground hover:bg-primary/15',
-        ghost: 'text-muted-foreground hover:bg-accent hover:text-accent-foreground',
-        link: 'text-primary hover:underline underline-offset-4',
+        default: 'bg-accent text-accent-fg hover:bg-accent/90',
+        destructive: 'bg-danger text-accent-fg hover:bg-danger/90',
+        outline: 'border border-border-strong bg-surface hover:bg-surface-2 data-[state=open]:bg-surface-2',
+        secondary: 'bg-accent-soft text-accent hover:bg-accent/20',
+        ghost: 'text-fg-muted hover:bg-surface-2 hover:text-fg',
+        link: 'text-accent hover:underline underline-offset-4',
       },
       size: {
-        default: 'h-10 px-4',
-        sm: 'h-9 px-3 text-[13px]',
-        icon: 'size-10',
+        default: 'h-9 min-h-fit px-3.5 py-1',
+        sm: 'h-8 min-h-fit gap-1.5 px-2.5 py-1 text-[13px]',
+        icon: 'size-9 shrink-0',
       },
     },
     defaultVariants: { variant: 'default', size: 'default' },
@@ -26,5 +26,5 @@ const buttonVariants = cva(
 
 export function Button({ className, variant, size, type = 'button', ...props }:
   ComponentProps<'button'> & VariantProps<typeof buttonVariants>) {
-  return <button data-slot="button" type={type} className={cn(buttonVariants({ variant, size, className }))} {...props} />
+  return <button data-slot="button" data-size={size} type={type} className={cn(buttonVariants({ variant, size, className }))} {...props} />
 }
