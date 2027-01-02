@@ -1,6 +1,74 @@
 use super::*;
 
 #[test]
+fn a_dashboard_losing_its_term_reports_unavailability_not_bad_credentials() {
+    assert!(controller_term(7, Some(7)).is_ok());
+    for current in [None, Some(8)] {
+        let error = controller_term(7, current).unwrap_err();
+        assert_eq!(error.0, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(error.1.contains("控制节点") && error.1.contains("登录"));
+    }
+    assert_eq!(denied().0, StatusCode::UNAUTHORIZED);
+}
+
+#[test]
+fn scoped_requests_never_fall_back_to_the_local_node() {
+    let mut h = HeaderMap::new();
+    assert_eq!(node_target(&h, None).unwrap(), None);
+    assert!(node_target(&h, Some(7)).is_err());
+    for bad in ["", "0", "07", "+7", "7,8", "7 ", "9007199254740992"] {
+        h.insert("x-hy2-node", bad.parse().unwrap());
+        assert!(node_target(&h, Some(7)).is_err(), "{bad}");
+    }
+    h.insert("x-hy2-node", "7".parse().unwrap());
+    assert!(node_target(&h, None).is_err());
+    assert_eq!(node_target(&h, Some(7)).unwrap(), None);
+    assert_eq!(node_target(&h, Some(8)).unwrap(), Some(7));
+    h.append("x-hy2-node", "7".parse().unwrap());
+    assert!(node_target(&h, Some(8)).is_err());
+}
+
+#[tokio::test]
+async fn agents_reject_admin_operations_and_wrong_method_payloads() {
+    let traffic = traffic::start();
+    let version = if VERSION == "000000000000" {
+        "123456789abc"
+    } else {
+        "000000000000"
+    };
+    let upgrade = json!({"action":"update-panel", "version":version});
+    assert!(helper::validate("service", &upgrade).is_ok());
+    for (op, data) in [
+        ("login", json!({"password":"secret"})),
+        ("password", json!({"current":"secret", "password":"other"})),
+        ("logout", json!({})),
+        ("cluster", json!({"action":"promote"})),
+        ("session", Value::Null),
+        ("login-audit", Value::Null),
+        ("updates", Value::Null),
+        ("service", upgrade),
+        ("update-panel", json!({"version":version})),
+        ("install", Value::Null),
+        ("config", json!("unexpected")),
+        ("traffic", json!({})),
+    ] {
+        assert!(!node_allowed(op, &data), "{op}");
+        let error = node_request(&traffic, op, data).await.unwrap_err();
+        assert_eq!(error.0, StatusCode::BAD_REQUEST, "{op}");
+    }
+}
+
+#[test]
+fn service_upgrades_are_scoped_to_the_correct_machine() {
+    assert!(node_allowed("service", &json!({"action":"update-core"})));
+    assert!(!node_allowed("service", &json!({"action":"update-panel"})));
+    assert!(!node_allowed("service", &json!({"action":"install"})));
+    let mut h = HeaderMap::new();
+    h.insert("x-hy2-node", "2".parse().unwrap());
+    assert!(unscoped(&h).is_err());
+}
+
+#[test]
 fn switching_protocols_selects_only_the_corresponding_cookie() {
     let mut headers = HeaderMap::new();
     for secure in [false, true] {

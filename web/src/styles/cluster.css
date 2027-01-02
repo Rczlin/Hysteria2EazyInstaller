@@ -1,0 +1,82 @@
+@layer components {
+  .cluster-control { gap: 8px; }
+  .cluster-control h2 { flex-wrap: wrap; }
+  .cluster-control h2 bdi { min-width: 0; color: var(--accent); }
+  .cluster-control > p { font-size: .8125rem; }
+  .cluster-traffic, .cluster-members { gap: var(--gap-tight); }
+  .cluster-readings {
+    display: grid;
+    grid-template-columns: minmax(6.5rem, .6fr) repeat(3, minmax(0, 1fr));
+    align-items: center;
+    gap: var(--gap-tight);
+    padding-block: 4px;
+  }
+  .cluster-readings + .cluster-readings { padding-top: var(--gap); border-top: 1px solid var(--border); }
+  .cluster-readings > span {
+    display: grid;
+    gap: 4px;
+    color: var(--fg-muted);
+    font-size: var(--text-label);
+  }
+  .cluster-readings b { color: var(--fg); font-size: var(--text-body); }
+  .cluster-readings .metric { border-left: 1px solid var(--border); padding-left: clamp(12px, 2vw, 28px); }
+  .cluster-readings .metric dd { min-height: 2.25rem; align-items: baseline; }
+  .cluster-readings + .cluster-readings .metric dd { min-height: 1.625rem; }
+  .cluster-filter {
+    min-height: 36px;
+    max-width: min(100%, 13rem);
+    padding-inline: 10px;
+    border-radius: var(--radius-control);
+    border: 1px solid var(--border-strong);
+    background: var(--surface);
+    cursor: pointer;
+  }
+  .cluster-check {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    min-height: 36px;
+    padding-inline: 6px;
+    cursor: pointer;
+  }
+  .cluster-check:has(:disabled) { color: var(--fg-muted); cursor: not-allowed; }
+  .cluster-check input { width: 16px; height: 16px; cursor: inherit; }
+  .cluster-identity { display: flex; align-items: center; gap: 8px; }
+  .cluster-identity .cluster-check { margin-left: -6px; }
+  .cluster-sub { margin-top: 4px; color: var(--fg-muted); font-size: var(--text-label); font-weight: 400; }
+  .cluster-members .data-table tr[data-selected='true'] { background: var(--accent-soft); }
+  .cluster-form { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--gap); }
+  .cluster-form label { display: grid; gap: 6px; font-weight: 550; }
+  .cluster-form p { line-height: 1.7; }
+  .cluster-form .terminal { max-height: 28dvh; }
+  .cluster-results { padding: var(--gap-tight); border-radius: var(--radius-control); background: var(--surface-2); }
+  .cluster-results ul { max-height: 30dvh; overflow-y: auto; }
+  .cluster-results li { display: flex; flex-wrap: wrap; gap: 4px 16px; justify-content: space-between; padding-block: 6px; }
+  .cluster-results li + li { border-top: 1px solid var(--border); }
+  @media (min-width: 721px) {
+    .cluster-members .data-table { table-layout: fixed; }
+    .cluster-members .data-table :is(th, td) { padding-inline: clamp(5px, .8vw, 12px); }
+    .cluster-members .data-table thead th:first-child { width: 25%; }
+    .cluster-members .data-table thead th:nth-child(4) { width: 11%; }
+    .cluster-members .data-table thead th:nth-child(5) { width: 15%; }
+    .cluster-members .data-table thead th:last-child { width: 9rem; }
+  }
+  @media (max-width: 720px), (pointer: coarse) {
+    .cluster-filter, .cluster-check { min-height: 44px; }
+    .cluster-identity .cluster-check { min-width: 44px; margin-left: -10px; }
+  }
+  @media (max-width: 720px) {
+    .cluster-readings { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+    .cluster-readings > span { grid-column: 1 / -1; display: flex; align-items: baseline; gap: 8px; }
+    .cluster-readings .metric { padding-left: 0; border: none; }
+    .cluster-readings .metric dd { min-height: 0; }
+    .cluster-readings .metric[data-size='lg'] dd > span { font-size: var(--text-metric); }
+    .cluster-readings .metric dt svg { display: none; }
+    .cluster-members .data-table th { padding-bottom: 8px; border-bottom: 1px solid var(--border); }
+    .cluster-members .data-table .cluster-sub { margin-top: 2px; }
+    .cluster-members .data-table .down, .cluster-members .data-table .up { display: inline; }
+    .cluster-members .data-table .up::before { content: ' / '; color: var(--fg-muted); }
+  }
+}

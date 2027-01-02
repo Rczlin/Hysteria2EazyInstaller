@@ -1,6 +1,6 @@
-import { Suspense, useCallback, useEffect, useState, type ReactNode } from 'react'
-import { Ellipsis, LogOut } from 'lucide-react'
-import { post, useQuery } from '@/lib/api'
+import { lazy, Suspense, useCallback, useEffect, useState, type ReactNode } from 'react'
+import { ArrowLeft, Ellipsis, LogOut } from 'lucide-react'
+import { post, useNodeWriteGuard, useQuery } from '@/lib/api'
 import { panelConnection } from '@/lib/connection'
 import { Brand, Callout, ConfirmDialog, NodeStatus, type Confirmation } from '@/components/shared'
 import { Badge } from '@/components/ui/badge'
@@ -13,6 +13,9 @@ import { watchNavigation } from './navigation-guard'
 
 type Route = typeof routes[number]
 type ShellProps = Pick<PageProps['system'], 'user' | 'signOut' | 'updating'> & { themeSwitch: ReactNode }
+type PanelProps = Omit<ShellProps, 'themeSwitch'> & Pick<PageProps['system'], 'confirm'> & { controls: ReactNode }
+
+const ClusterPage = lazy(() => import('@/pages/cluster').then(({ ClusterPage }) => ({ default: ClusterPage })))
 
 const groups = [
   { label: '节点', items: routes.filter(route => route.group === 'node') },
@@ -74,13 +77,98 @@ function focusContent() {
   document.getElementById('content')?.focus({ preventScroll: true })
 }
 
-export function AppShell({ user, signOut, updating, themeSwitch }: ShellProps) {
-  const [hash, setHash] = useState(location.hash)
+export function AppShell({ themeSwitch, ...props }: ShellProps) {
+  const [targets] = useState(() => new URLSearchParams(location.search).getAll('node'))
   const [confirmation, setConfirmation] = useState<Confirmation>()
   // A blocked Back gesture must not replace an open or submitting dialog.
   const confirm = useCallback((value: Confirmation) => {
     setConfirmation(current => current ?? value)
   }, [])
+  function logout() {
+    confirm({
+      title: '退出登录？', description: '此浏览器需要重新输入面板密码才能继续管理。', action: '退出登录',
+      submit: async () => { await post('logout', {}); props.signOut('') },
+    })
+  }
+  const controls = <div className="app-controls">
+    {themeSwitch}
+    <Button variant="ghost" size="icon" onClick={logout} title="退出登录" aria-label="退出登录"><LogOut /></Button>
+  </div>
+
+  // The API target is fixed for the lifetime of the document.
+  const staleTarget = !props.user.cluster && targets.length > 0
+  useEffect(() => {
+    if (!staleTarget) return
+    const url = new URL(location.href)
+    url.searchParams.delete('node')
+    location.replace(url.href)
+  }, [staleTarget])
+  if (staleTarget) return null
+
+  return <>
+    {props.user.cluster
+      ? <ClusterShell {...props} controls={controls} confirm={confirm} targets={targets} />
+      : <NodeShell {...props} controls={controls} confirm={confirm} />}
+    {confirmation && <ConfirmDialog confirmation={confirmation} close={() => setConfirmation(undefined)} />}
+  </>
+}
+
+function selectNode(id: string) {
+  location.assign(`${location.origin}${location.pathname}?node=${encodeURIComponent(id)}#overview`)
+}
+
+function ClusterLink({ name }: { name?: string }) {
+  return <div className="mb-4 flex flex-wrap items-center gap-3">
+    <a href={`${location.origin}${location.pathname}`} className="inline-flex items-center gap-2 rounded-md bg-primary px-4 py-2 font-medium text-primary-foreground">
+      <ArrowLeft size={16} />返回集群
+    </a>
+    {name && <strong className="break-all">当前节点：{name}</strong>}
+  </div>
+}
+
+function ClusterShell({ targets, ...props }: PanelProps & { targets: string[] }) {
+  if (targets.length) return <SelectedNode {...props} id={targets.length === 1 ? targets[0] : ''} />
+  return <ClusterLayout controls={props.controls}>
+    <Suspense fallback={<CardSkeleton />}>
+      <ClusterPage onSelect={selectNode} confirm={props.confirm} />
+    </Suspense>
+  </ClusterLayout>
+}
+
+function ClusterLayout({ controls, children }: { controls: ReactNode; children: ReactNode }) {
+  useEffect(() => { document.title = '集群管理 · HY2' }, [])
+  return <div className="app-shell">
+    <a className="skip-link" href="#content" onClick={event => { event.preventDefault(); focusContent() }}>跳至内容</a>
+    <header className="app-bar"><Brand />{controls}</header>
+    <main id="content" tabIndex={-1} className="workspace">{children}</main>
+  </div>
+}
+
+function SelectedNode({ id, ...props }: PanelProps & { id: string }) {
+  const cluster = useQuery('cluster', 5000)
+  const node = /^[1-9]\d*$/.test(id) ? cluster.data?.nodes.find(node => node.id === id) : undefined
+  const lost = cluster.data && cluster.data.leader !== cluster.data.id
+  const warning = cluster.error ? `${cluster.error} 暂时无法核实节点，已暂停操作。请重试，或运行 hy2 cluster status 确认当前主控并登录。`
+    : lost ? '当前面板已失去主控权，请运行 hy2 cluster status 确认当前主控并登录。'
+      : !node ? '节点不存在，请返回集群重新选择。' : ''
+  useNodeWriteGuard(warning)
+  if (node && !lost) return <>
+    {warning && <div className="workspace">
+      <ClusterLink name={node.name} />
+      <Callout tone="warning" retry={cluster.refresh} pending={cluster.pending}>{warning}</Callout>
+    </div>}
+    <NodeShell {...props} nodeName={node.name} blocked={!!warning} />
+  </>
+  return <ClusterLayout controls={props.controls}>
+    <ClusterLink />
+    {cluster.error || cluster.data
+      ? <Callout retry={cluster.refresh} pending={cluster.pending}>{warning}</Callout>
+      : <CardSkeleton />}
+  </ClusterLayout>
+}
+
+function NodeShell({ user, signOut, updating, controls, confirm, nodeName, blocked }: PanelProps & { nodeName?: string; blocked?: boolean }) {
+  const [hash, setHash] = useState(location.hash)
   const [entry, setEntry] = useState<'setup' | 'dashboard'>()
   const status = useQuery('status', entry === 'setup' ? 5000 : 15000)
   const route = currentRoute(hash)
@@ -98,7 +186,7 @@ export function AppShell({ user, signOut, updating, themeSwitch }: ShellProps) {
     setHash(next)
     focusContent()
   }), [])
-  useEffect(() => { document.title = `${title} · HY2` }, [title])
+  useEffect(() => { document.title = nodeName ? `${title} · ${nodeName} · HY2` : `${title} · HY2` }, [title, nodeName])
 
   function finish() {
     location.hash = 'overview'
@@ -106,14 +194,7 @@ export function AppShell({ user, signOut, updating, themeSwitch }: ShellProps) {
     setEntry('dashboard')
     focusContent()
   }
-  function logout() {
-    confirm({
-      title: '退出登录？', description: '此浏览器需要重新输入面板密码才能继续管理。', action: '退出登录',
-      submit: async () => { await post('logout', {}); signOut('') },
-    })
-  }
-
-  return <div className={dashboard ? 'app-shell dashboard' : 'app-shell'}>
+  return <div className={dashboard ? 'app-shell dashboard' : 'app-shell'} inert={blocked}>
     <a className="skip-link" href="#content" onClick={event => { event.preventDefault(); focusContent() }}>跳至内容</a>
     <header className="app-bar">
       <Brand />
@@ -122,13 +203,11 @@ export function AppShell({ user, signOut, updating, themeSwitch }: ShellProps) {
         <Navigation active={route} />
         <ConnectionBadge />
       </>}
-      <div className="app-controls">
-        {themeSwitch}
-        <Button variant="ghost" size="icon" onClick={logout} title="退出登录" aria-label="退出登录"><LogOut /></Button>
-      </div>
+      {controls}
     </header>
     {dashboard && <TabBar active={route} />}
     <main id="content" tabIndex={-1} className="workspace">
+      {nodeName !== undefined && <ClusterLink name={nodeName} />}
       {setup && <div hidden={audit} inert={audit}>
         <Suspense fallback={<CardSkeleton />}>
           <installRoute.Component status={status} confirm={confirm} finish={finish} user={user} updating={updating} />
@@ -141,6 +220,5 @@ export function AppShell({ user, signOut, updating, themeSwitch }: ShellProps) {
       {(dashboard || (setup && audit)) && <Page route={route} status={status} user={user} confirm={confirm}
         signOut={signOut} updating={updating} tab={audit ? 'audit' : 'panel'} standalone={setup} />}
     </main>
-    {confirmation && <ConfirmDialog confirmation={confirmation} close={() => setConfirmation(undefined)} />}
   </div>
 }

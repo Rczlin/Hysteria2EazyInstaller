@@ -871,6 +871,24 @@ panel_installed(){
     [[ -f $PANEL_DIR/panel.env && -x $PANEL_BIN ]] || { red "请先运行 hy2 panel install"; return 1; }
 }
 
+cluster_identity(){ [[ -e $PANEL_DATA/cluster/identity.json || -L $PANEL_DATA/cluster/identity.json ]]; }
+cluster_pending(){ [[ -e $PANEL_DATA/cluster/pending.json || -L $PANEL_DATA/cluster/pending.json ]]; }
+cluster_enabled(){ cluster_identity || cluster_pending; }
+
+cluster_recovery_notice(){
+    red '加入结果尚未确认，已保留本机密钥。请运行 hy2 cluster recover；仅在确认控制端没有登记本机后，才可运行 hy2 cluster leave。'
+}
+
+require_standalone(){
+    if cluster_identity; then
+        red '本机仍在集群中，请先在控制端移除成员，再在本机运行 hy2 cluster leave。'
+        return 1
+    elif cluster_pending; then
+        cluster_recovery_notice
+        return 1
+    fi
+}
+
 panel_info() (
     local HY2_LISTEN HY2_TLS HY2_HOST HY2_TUNNEL_HOST='' HY2_IP_HOSTS=0 HY2_PROTOCOL=auto port_number pin scheme=http
     panel_installed || exit 1
@@ -878,6 +896,9 @@ panel_info() (
     . "$PANEL_DIR/panel.env" || exit 1
     port_number=${HY2_LISTEN##*:}
     if [[ $HY2_TLS == 1 ]]; then scheme=https; fi
+    if cluster_enabled; then
+        yellow '集群模式：以下为本机 Web 设置，仅本机成为控制端且有多数票时可访问。查看角色：hy2 cluster status'
+    fi
     echo "面板监听：$HY2_LISTEN (TCP)    协议：${scheme^^}（设置：$HY2_PROTOCOL）"
     green "面板：$scheme://$HY2_HOST:$port_number/"
     if [[ $HY2_IP_HOSTS == 1 ]]; then
@@ -952,7 +973,17 @@ panel_address(){
 }
 
 panel_check_listener_port(){
-    local sockets pid='' line
+    local sockets pid='' line voter_port
+    if cluster_identity; then
+        if ! voter_port=$(HY2_CLUSTER_DIR="$PANEL_DATA/cluster" runuser -u hy2-panel -- "$PANEL_BIN" cluster port) ||
+           [[ ! $voter_port =~ ^(0|[1-9][0-9]{0,4})$ ]] || (( voter_port > 65535 )); then
+            red '无法读取本机集群端口，请检查集群身份和面板版本。'; return 1
+        fi
+        if [[ $p == "$voter_port" ]]; then red "TCP 端口 $p 已用于集群通信，请选择其他面板端口。"; return 1; fi
+    elif cluster_pending; then
+        cluster_recovery_notice
+        return 1
+    fi
     if [[ $listen != 0.0.0.0 && $listen != 127.0.0.1 ]] &&
        ! ip -o -4 addr show | awk -v ip="$listen" 'split($4,a,"/") && a[1]==ip {ok=1} END {exit !ok}'; then
         red '请输入已配置在本机网卡上的 IPv4 地址'; return 1
@@ -961,7 +992,8 @@ panel_check_listener_port(){
     [[ -n $sockets ]] || return 0
     if [[ -f $PANEL_DIR/panel.env ]]; then pid=$(systemctl show -p MainPID --value hy2-panel) || return 1; fi
     while IFS= read -r line; do
-        if [[ ! $pid =~ ^[1-9][0-9]*$ || $line != *"pid=$pid,"* ]]; then
+        if [[ ! $pid =~ ^[1-9][0-9]*$ || $line != *"pid=$pid,"* ]] ||
+           { cluster_enabled && [[ $p != "${HY2_LISTEN##*:}" ]]; }; then
             red "面板 TCP 端口 $p 已被占用"; return 1
         fi
     done <<< "$sockets"
@@ -1080,8 +1112,11 @@ panel_prepare_listener() (
     mv -f -- "$tmp"/panel.* "$PANEL_DIR/" || exit 1
     if [[ $running == yes ]]; then
         systemctl restart hy2-panel && sleep 2 && systemctl is-active --quiet hy2-panel || exit 1
-        pid=$(systemctl show -p MainPID --value hy2-panel) || exit 1
-        [[ $pid =~ ^[1-9][0-9]*$ && $(ss -Hltpn "sport = :$p") == *"pid=$pid,"* ]] || exit 1
+        # Followers have no Web socket; even a leader must regain quorum first.
+        if ! cluster_enabled; then
+            pid=$(systemctl show -p MainPID --value hy2-panel) || exit 1
+            [[ $pid =~ ^[1-9][0-9]*$ && $(ss -Hltpn "sport = :$p") == *"pid=$pid,"* ]] || exit 1
+        fi
     elif [[ $edited == yes ]]; then yellow '面板原先已停止，本次只保存设置。'; fi
     trap - EXIT INT TERM
     rm -rf -- "$tmp"
@@ -1275,7 +1310,7 @@ panel_auth_switch() (
 )
 
 panel_auth_enable(){ panel_auth_switch yes; }
-panel_auth_standalone(){ panel_auth_switch no; }
+panel_auth_standalone(){ require_standalone && panel_auth_switch no; }
 
 panel_units(){
     cat > "$HELPER_UNIT" <<EOF || return 1
@@ -1324,6 +1359,30 @@ EOF
     chmod 644 "$HELPER_UNIT" "$PANEL_UNIT" && systemctl daemon-reload
 }
 
+cluster_capable(){
+    runuser -u hy2-panel -- "$1" installer | grep -Fx 'cluster_command() (' >/dev/null
+}
+
+panel_owns_command() (
+    set -o pipefail
+    [[ -f $HY2_CMD && ! -L $HY2_CMD ]] && runuser -u hy2-panel -- "$1" installer | cmp -s - "$HY2_CMD"
+)
+
+cluster_check_command(){
+    if [[ $# == 1 ]]; then
+        # A newer command may already be installed alongside the previous panel.
+        panel_owns_command "$1" && return 0
+    elif [[ -f $HY2_CMD && ! -L $HY2_CMD ]] && grep -Fxq 'cluster_command() (' "$HY2_CMD"; then
+        return 0
+    fi
+    red "现有 $HY2_CMD 与面板版本不匹配，已保留原文件。请先备份并移走该文件，再用新版 Hy2Installer.sh 重试。"
+    return 1
+}
+
+cluster_prepare_command(){
+    if [[ -e $HY2_CMD || -L $HY2_CMD ]]; then cluster_check_command; else install_panel_command; fi
+}
+
 panel_stage(){
     local asset=hy2-panel-linux-amd64 version
     if [[ -n ${HY2_PANEL_BIN:-} ]]; then
@@ -1340,6 +1399,9 @@ panel_stage(){
     if ! runuser -u hy2-panel -- "$2" installer | grep -Fx 'install_node() (' >/dev/null; then
         red '此面板版本不支持网页安装，请等待 GitHub 完成发布再试。'; return 1
     fi
+    if { [[ $1 == cluster ]] || cluster_enabled; } && ! cluster_capable "$2"; then
+        red '此面板版本不支持集群，请等待 GitHub 完成发布再试。'; return 1
+    fi
     echo "$version"
     # Do not replace a live auth provider with an older, password-only panel.
     if [[ -e $PANEL_DIR/auth.enabled ]]; then
@@ -1348,8 +1410,9 @@ panel_stage(){
 }
 
 panel_healthy(){
-    local unit pid
-    for unit in hy2-helper hy2-panel; do
+    local unit pid units=(hy2-helper)
+    if [[ ${1:-} != cluster ]]; then units+=(hy2-panel); fi
+    for unit in "${units[@]}"; do
         pid=$(systemctl show -p MainPID --value "$unit") || return 1
         [[ /proc/$pid/exe -ef $PANEL_BIN ]] || return 1
     done
@@ -1359,19 +1422,26 @@ panel_healthy(){
 
 # 单独的临时 systemd 服务检查重启结果，避免更新 helper 时中断回滚操作。
 panel_activate(){
-    local previous="$1.old" units=(hy2-helper hy2-panel) sync_cli=no
-    sleep 2
-    exec 9>/run/hy2-config.lock || return 1
-    flock -w 15 9 || { rm -f -- "$1"; return 1; }
-    if [[ -e $PANEL_DIR/auth.enabled ]]; then units+=(hy2-auth.service); fi
-    if [[ -f $HY2_CMD && ! -L $HY2_CMD ]] && cmp -s "$HY2_CMD" <("$PANEL_BIN" installer); then
-        sync_cli=yes
+    local previous="$1.old" units=(hy2-helper) sync_cli=no mode=${2:-update}
+    # Enrollment already holds the lock. Keep Web stopped until identity.json exists.
+    if [[ $mode != cluster ]]; then
+        sleep 2
+        exec 9>/run/hy2-config.lock || return 1
+        flock -w 15 9 || { rm -f -- "$1"; return 1; }
+        units+=(hy2-panel)
     fi
+    if panel_owns_command "$PANEL_BIN" || [[ $mode == cluster && ! -e $HY2_CMD && ! -L $HY2_CMD ]]; then
+        sync_cli=yes
+    elif [[ $mode == cluster ]]; then
+        cluster_check_command "$1" || return 1
+    fi
+    if [[ $mode == cluster ]]; then systemctl stop hy2-panel || return 1; fi
+    if [[ -e $PANEL_DIR/auth.enabled ]]; then units+=(hy2-auth.service); fi
     if ! ln "$PANEL_BIN" "$previous" || ! mv -f "$1" "$PANEL_BIN"; then
         rm -f "$1" "$previous"
         return 1
     fi
-    if systemctl --no-block restart "${units[@]}" && sleep 3 && panel_healthy &&
+    if systemctl --no-block restart "${units[@]}" && sleep 3 && panel_healthy "$mode" &&
        { [[ $sync_cli == no ]] || install_panel_command; }; then
         rm -f "$previous"
         return 0
@@ -1430,6 +1500,14 @@ panel_cleanup(){
 cleanup_install(){
     local saved=$1 was_running=$2
     trap '' INT TERM
+    # The controller may have committed a new voter already. Never discard its keys.
+    if cluster_enabled; then
+        [[ -z $saved ]] || rm -rf -- "$saved"
+        if cluster_identity; then
+            red '已保存集群身份，请检查 hy2 panel log 并用 hy2 panel enable 和 hy2 panel start 恢复服务。'
+        else cluster_recovery_notice; fi
+        return 1
+    fi
     if [[ -n $saved && -f $saved/config && ! $saved/config -ef $HY_CONF ]]; then
         mv -f "$saved/config" "$HY_CONF" || { red '恢复配置失败，请检查节点后再卸载面板'; return 1; }
         if (( was_running )); then restart_service; fi
@@ -1438,8 +1516,14 @@ cleanup_install(){
     panel_cleanup
 }
 
+panel_enable_install(){
+    if ! systemctl enable --now hy2-helper hy2-panel || ! sleep 2 || ! panel_healthy; then
+        red "面板启动失败，请查看 journalctl -u hy2-panel -u hy2-helper"; return 1
+    fi
+}
+
 panel_install() (
-    local p listen protocol HY2_LISTEN='' HY2_TUNNEL_HOST='' HY2_PROTOCOL=auto path original='' running=0 existing=no initial_password=''
+    local p listen protocol HY2_LISTEN='' HY2_TUNNEL_HOST='' HY2_PROTOCOL=auto path original='' running=0 existing=no initial_password='' mode=install
     for path in "$PANEL_BIN" "$PANEL_UNIT" "$HELPER_UNIT" "$PANEL_DATA" "$PANEL_DIR" "$PANEL_HOOK"; do
         if [[ -e $path || -L $path ]]; then
             red "已存在 $path，拒绝覆盖。若已安装请用 hy2 panel info 或 hy2 panel update"
@@ -1455,17 +1539,35 @@ panel_install() (
         }
         existing=yes
     fi
-    panel_choose_listener && ensure_packages && panel_check_listener_port || exit 1
+    if [[ ${1:-} == join ]]; then
+        mode=cluster
+        p=8443; listen=127.0.0.1; protocol=auto
+    else
+        panel_choose_listener || exit 1
+    fi
+    ensure_packages || exit 1
+    if [[ $mode == cluster && $# == 2 ]]; then
+        # Outbound-only agents reserve a local Web address for a future leave.
+        p=$(ss -Hltn | awk '
+            { sub(/^.*:/, "", $4); used[$4]=1 }
+            END {
+                for (p=8443; p<=65535; p++)
+                    if (p!=19998 && p!=19999 && !(p in used)) { print p; exit }
+                exit 1
+            }') || { red '找不到可用的本机面板端口'; exit 1; }
+    fi
+    panel_check_listener_port || exit 1
     if [[ -n $(ss -Hltn 'sport = :19999') ]]; then red '统计端口 19999 已被占用'; exit 1; fi
 
-    install_hy2_command || exit 1
+    if [[ $mode == install ]]; then install_hy2_command || exit 1; fi
     useradd -r -U -M -d "$PANEL_DATA" -s /usr/sbin/nologin hy2-panel || exit 1
     trap 'cleanup_install "$original" "$running"' EXIT
     trap 'exit 130' INT TERM
     umask 077
     install -d -m 750 -o root -g hy2-panel "$PANEL_DIR" || exit 1
     install -d -m 700 -o hy2-panel -g hy2-panel "$PANEL_DATA" || exit 1
-    panel_stage install "$PANEL_BIN" || exit 1
+    panel_stage "$mode" "$PANEL_BIN" || exit 1
+    if [[ $mode == cluster ]]; then cluster_prepare_command || exit 1; fi
     panel_password generate || exit 1
     panel_prepare_listener || exit 1
 
@@ -1473,24 +1575,27 @@ panel_install() (
     if [[ $existing == no ]]; then touch "$PANEL_DIR/node.pending" || exit 1; fi
     chown root:hy2-panel "$PANEL_DIR"/* && chmod 640 "$PANEL_DIR"/* || exit 1
     panel_units || exit 1
-    if ! systemctl enable --now hy2-helper hy2-panel || ! sleep 2 || ! panel_healthy; then
-        red "面板启动失败，请查看 journalctl -u hy2-panel -u hy2-helper"; exit 1
-    fi
+    if [[ $mode == install ]]; then panel_enable_install || exit 1; fi
     if [[ $existing == yes ]]; then
         original=$(mktemp -d "$HY_DIR/.install.XXXXXX") || exit 1
         ln "$HY_CONF" "$original/config" || exit 1
         service_active && running=1
         change_stats add || exit 1
     fi
+    if [[ $mode == cluster ]]; then
+        cluster_apply "$@" && panel_enable_install || exit 1
+    fi
     trap - EXIT INT TERM
     [[ -z $original ]] || rm -rf -- "$original"
     panel_info
     yellow "面板密码（仅显示一次）：$initial_password"
-    if [[ $existing == no ]]; then green '面板已就绪。请登录网页完成节点安装。'; fi
+    if [[ $mode == cluster ]]; then
+        green '已加入集群，请在控制端管理本机节点。本机面板密码可用 hy2 panel reset 重置。'
+    elif [[ $existing == no ]]; then green '面板已就绪。请登录网页完成节点安装。'; fi
 )
 
 panel_remove(){
-    panel_installed || return 1
+    require_standalone && panel_installed || return 1
     if systemctl is-active --quiet hy2-panel-upgrade; then red "面板正在更新，请稍后再试"; return 1; fi
     if [[ -e $PANEL_DIR/auth.enabled || -e $PANEL_DIR/auth.secret ]] || grep -qs '^auth_managed=yes$' "$HY_ENV"; then
         panel_auth_standalone || { red '未能恢复独立节点认证，已中止卸载，请检查认证文件和节点配置'; return 1; }
@@ -1550,15 +1655,135 @@ panel_command(){
         listen) with_config_lock panel_listen ;;
         tunnel) with_config_lock panel_tunnel "${@:2}" ;;
         standalone)
+            require_standalone || return 1
             confirm '切回独立随机密码，删除所有面板设备密码并重启运行中的节点？客户端需重新导入。' || return 0
             with_config_lock panel_auth_standalone ;;
         remove)
+            require_standalone || return 1
             if [[ -e $PANEL_DIR/auth.enabled ]]; then yellow '卸载会清除设备密码，改用新随机节点密码。客户端需重新导入。'; fi
             confirm '卸载面板并清除面板密码、证书和流量历史？节点配置将保留。' || return 0
             with_config_lock panel_remove ;;
         *) usage; return 1 ;;
     esac
 }
+
+cluster_usage(){
+    cat <<'EOF'
+用法：hy2 cluster <命令>
+  init <名称> <IP:端口>           在已安装面板的本机创建集群
+  invite                         在控制端生成一次性邀请码，请保密
+  join <名称> [IP:端口]           从标准输入读取邀请码，缺少面板时自动安装
+  recover                        加入结果不明时，用保留的密钥确认成员身份并启动服务
+  status                         查看控制端和节点状态
+  edit <ID> <名称> [分组]         修改节点名称和分组
+  auto on|off                    开关自动选举
+  transfer <ID>                  移交控制端，使用目标机面板密码重新登录
+  promote                        在本机发起选举（仍需多数票）
+  remove <ID>                    从集群移除成员，不删除其本机数据
+  leave                          清除本机集群身份，恢复独立面板
+不填地址的节点仅主动连接。候选机之间须能双向访问各自的固定 IP 和 TCP 端口
+（建议内网 9443，勿与 Web 端口共用）。仅两台候选机时，缺少任一台都无法取得多数票。
+只有获得多数票的控制端提供 Web；各机的密码、监听配置和 HY2 数据独立保留。
+EOF
+}
+
+# Only the unprivileged CLI receives the ticket, never as an argument or environment value.
+cluster_apply(){
+    runuser -u hy2-panel -- "$PANEL_BIN" cluster "$@" <<< "${cluster_ticket:-}" || return 1
+    if [[ $1 == leave ]]; then ! cluster_enabled; else cluster_identity; fi
+}
+
+cluster_endpoint() (
+    local HY2_LISTEN=127.0.0.1:8443 number=${1##*:}
+    if [[ -f $PANEL_DIR/panel.env ]]; then
+        # shellcheck source=/dev/null
+        . "$PANEL_DIR/panel.env" || exit 1
+    fi
+    if [[ $1 != *:* || ! $number =~ ^[1-9][0-9]{0,4}$ || $number == "${HY2_LISTEN##*:}" ||
+          $number == 19998 || $number == 19999 ]] || (( number > 65535 )); then
+        red '请指定 IP:端口，避开本机 Web 端口、19998 和 19999。'; exit 1
+    fi
+)
+
+cluster_change() (
+    local stage='' running=no
+    if systemctl is-active --quiet hy2-panel-upgrade; then red '面板正在更新，请稍后再试'; exit 1; fi
+    if [[ $1 == leave ]]; then
+        cluster_enabled || { red '本机尚未加入集群。'; exit 1; }
+    elif [[ $1 == recover ]]; then
+        cluster_pending || { red '本机没有待确认的加入请求。'; exit 1; }
+    else
+        require_standalone || exit 1
+        if [[ $# == 3 ]]; then cluster_endpoint "$3" || exit 1; fi
+        if [[ $1 == join && ! -f $PANEL_DIR/panel.env ]]; then panel_install "$@"; exit $?; fi
+    fi
+    panel_installed || exit 1
+    if ! cluster_capable "$PANEL_BIN"; then
+        stage=$(mktemp "$PANEL_BIN.XXXXXX") || exit 1
+        trap 'rm -f -- "$stage"' EXIT
+        panel_stage cluster "$stage" || exit 1
+    else
+        cluster_prepare_command || exit 1
+    fi
+    if systemctl is-active --quiet hy2-panel; then running=yes; fi
+    # shellcheck disable=SC2329
+    restore_panel(){
+        trap - EXIT INT TERM
+        [[ -z $stage ]] || rm -f -- "$stage"
+        if cluster_pending && ! cluster_identity; then cluster_recovery_notice
+        elif [[ $running == yes ]] && ! systemctl is-active --quiet hy2-panel; then
+            systemctl start hy2-helper hy2-panel || red '恢复面板失败，请检查 hy2 panel log'
+        fi
+        exit 1
+    }
+    trap restore_panel EXIT
+    trap 'exit 1' INT TERM
+    if [[ -n $stage ]]; then panel_activate "$stage" cluster || exit 1
+    else systemctl stop hy2-panel || exit 1; fi
+    cluster_apply "$@" || exit 1
+    trap - EXIT INT TERM
+    if [[ $1 == recover ]]; then
+        panel_enable_install || exit 1
+    elif ! systemctl start hy2-helper hy2-panel || ! sleep 2 || ! panel_healthy; then
+        red '集群设置已保存，但服务启动失败，请检查 hy2 panel log。'; exit 1
+    fi
+    if [[ $1 == leave ]]; then green '已退出集群，恢复本机独立面板。'
+    else green '已保存集群身份，运行 hy2 cluster status 查看状态。'; fi
+)
+
+cluster_command() (
+    local cluster_ticket=''
+    export HY2_CLUSTER_DIR="$PANEL_DATA/cluster"
+    case ${1:-} in
+        ''|help|-h|--help) cluster_usage ;;
+        init|join|recover|leave)
+            case "$1:$#" in
+                init:3|recover:1) ;;
+                leave:1)
+                    cluster_enabled || { red '本机尚未加入集群。'; exit 1; }
+                    if cluster_identity; then
+                        yellow '请先移交控制权并在控制端移除本机成员，以免失去多数票。本操作仅清除本机集群身份。'
+                    else
+                        yellow '仅在确认控制端没有登记本机后继续。删除待确认的密钥可能导致集群永久失去多数票；如不确定，请运行 hy2 cluster recover。'
+                    fi
+                    confirm '按原监听设置重新开放本机独立面板？节点、设备密码和流量历史将保留。' || exit 0 ;;
+                join:2|join:3)
+                    set +x
+                    export -n cluster_ticket
+                    IFS= read -rs -p '请输入一次性邀请码：' cluster_ticket || [[ -n $cluster_ticket ]] || exit 1
+                    if [[ -t 0 ]]; then echo; fi
+                    [[ -n $cluster_ticket ]] || exit 1
+                    exec </dev/null ;;
+                *) cluster_usage; exit 1 ;;
+            esac
+            with_config_lock cluster_change "$@" ;;
+        status|invite|transfer|promote|auto|remove|edit)
+            panel_installed || exit 1
+            if [[ $1 == remove && $# == 2 && -t 0 ]]; then confirm '确认从集群移除此成员？请先检查剩余候选机能否取得多数票。' || exit 0; fi
+            runuser -u hy2-panel -- "$PANEL_BIN" cluster "$@" ;;
+        *) cluster_usage; exit 1 ;;
+    esac
+)
 
 with_config_lock() (
     exec 9>/run/hy2-config.lock || exit 1
@@ -1667,6 +1892,7 @@ install_node() (
 )
 
 unsthysteria(){
+    require_standalone || return 1
     confirm "确定彻底卸载 Hysteria 2 及面板（删除配置、证书、历史、服务和用户）？" || { yellow "已取消"; return 0; }
     if [[ -f $PANEL_DIR/panel.env ]]; then panel_remove || return 1; fi
     load_state >/dev/null 2>&1
@@ -2153,6 +2379,7 @@ menu(){
     echo '  ────────────────────────────────────────────────'
     echo "  Web 面板    $panel_state${HY2_LISTEN:+    $HY2_LISTEN}${autostart:+    $autostart}"
     echo "  HY2 节点    $node_state"
+    if cluster_enabled; then echo '  集群模式    仅控制端提供 Web，查看状态：hy2 cluster status'; fi
     echo '  ────────────────────────────────────────────────'
     if [[ $panel == yes ]]; then
         echo '  Web 面板'
@@ -2184,6 +2411,7 @@ menu(){
         echo '    6. 重新注册 hy2 命令'
         if [[ -f $HY2_CMD ]]; then echo '   21. 卸载 hy2 命令'; fi
     fi
+    echo '   22. 集群管理帮助（hy2 cluster help）'
     echo '    0. 退出'
     echo
     while IFS= read -rp '请选择操作：' choice; do
@@ -2192,6 +2420,7 @@ menu(){
             1) if [[ $panel == yes ]]; then panel_info; else panel_command install; fi; return $? ;;
             6) if [[ $panel == yes || $node == yes || -f $HY2_CMD ]]; then with_config_lock registerhy2; return $?; fi ;;
             21) if [[ $panel == no && -f $HY2_CMD ]]; then with_config_lock unregisterhy2; return $?; fi ;;
+            22) cluster_usage; return $? ;;
         esac
         if [[ $panel == yes ]]; then
             case $choice in
@@ -2240,6 +2469,8 @@ usage(){
   panel install | info | reset | update | standalone | remove
   panel listen    设置面板监听端口、范围和 HTTP/HTTPS 协议
   panel tunnel <完整域名|off>    设置或取消本机面板的 Cloudflare Tunnel 域名
+  cluster init <名称> <IP:端口> | join <名称> [IP:端口] | recover | status | leave
+  cluster help   查看集群管理、邀请、移交和选举命令
 EOF
 }
 
@@ -2255,6 +2486,7 @@ main(){
         show )      with_config_lock showconf ;;
         update )    with_config_lock update_core ;;
         panel )     panel_command "${@:2}" ;;
+        cluster )   cluster_command "${@:2}" ;;
         -h|--help|help ) usage ;;
         * )         usage; exit 1 ;;
     esac

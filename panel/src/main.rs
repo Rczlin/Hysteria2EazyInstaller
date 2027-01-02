@@ -1,6 +1,7 @@
 mod access;
 mod audit;
 mod auth;
+mod cluster;
 mod devices;
 mod helper;
 mod sources;
@@ -27,6 +28,7 @@ use std::{
     io::{self, BufReader},
     net::SocketAddr,
     sync::Arc,
+    time::Duration,
 };
 
 static WEB: Dir = include_dir!("$CARGO_MANIFEST_DIR/../web/dist");
@@ -36,11 +38,15 @@ const VERSION: &str = match option_env!("HY2_BUILD") {
 };
 const CERT: &str = "/etc/hy2-panel/panel.crt";
 const KEY: &str = "/etc/hy2-panel/panel.key";
+const NODE_HEADER: &str = "x-hy2-node";
+const ROLE_INTERVAL: Duration = Duration::from_millis(200);
 
 struct Panel {
     audit: Arc<audit::Audit>,
     auth: auth::Auth,
     traffic: traffic::Traffic,
+    cluster: Option<cluster::Cluster>,
+    term: u64,
     access: access::Access,
     pin: String,
 }
@@ -95,28 +101,145 @@ fn cookie(token: &str, secure: bool) -> Response {
     ([(header::SET_COOKIE, value)], Json(json!({}))).into_response()
 }
 
+fn unscoped(h: &HeaderMap) -> Result<(), ApiError> {
+    if h.contains_key(NODE_HEADER) {
+        return Err(invalid("此操作不接受节点标识"));
+    }
+    Ok(())
+}
+
+// None means execute locally, never fall back to local on a bad selector.
+fn node_target(h: &HeaderMap, local: Option<u64>) -> Result<Option<u64>, ApiError> {
+    let Some(local) = local else {
+        unscoped(h)?;
+        return Ok(None);
+    };
+    let mut values = h.get_all(NODE_HEADER).iter();
+    let id = values
+        .next()
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&id| id < (1 << 53) && values.next().is_none())
+        .ok_or(invalid("请选择有效的集群节点"))?;
+    Ok((id != local).then_some(id))
+}
+
+// The broker and the executing node use the same allowlist. Null is a GET;
+// only JSON objects are writes. Panel administration never enters this API.
+enum NodeOp {
+    Traffic,
+    Devices,
+    Sources,
+    Share,
+    History,
+    Mark,
+    Edit,
+    DeviceShare,
+    Helper,
+}
+
+fn node_op(op: &str, data: &Value) -> Option<NodeOp> {
+    match (op, data) {
+        ("traffic", Value::Null) => Some(NodeOp::Traffic),
+        ("devices", Value::Null) => Some(NodeOp::Devices),
+        ("sources", Value::Null) => Some(NodeOp::Sources),
+        ("share", Value::Null) => Some(NodeOp::Share),
+        ("config" | "status" | "logs", Value::Null) => Some(NodeOp::Helper),
+        ("traffic-history", Value::Object(_)) => Some(NodeOp::History),
+        ("source", Value::Object(_)) => Some(NodeOp::Mark),
+        ("device", Value::Object(_)) => Some(NodeOp::Edit),
+        ("device-share", Value::Object(_)) => Some(NodeOp::DeviceShare),
+        ("config" | "install" | "diagnose", Value::Object(_)) => Some(NodeOp::Helper),
+        ("service", Value::Object(_))
+            if matches!(
+                data["action"].as_str(),
+                Some("start" | "stop" | "restart" | "backup" | "restore" | "update-core")
+            ) =>
+        {
+            Some(NodeOp::Helper)
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn node_allowed(op: &str, data: &Value) -> bool {
+    node_op(op, data).is_some()
+}
+
+pub(crate) async fn node_request(
+    traffic: &traffic::Traffic,
+    op: &str,
+    data: Value,
+) -> Result<Value, ApiError> {
+    match node_op(op, &data).ok_or(invalid("未知节点操作或请求格式错误"))? {
+        NodeOp::Traffic => Ok(traffic.snapshot()),
+        NodeOp::Devices => devices::list(traffic).await,
+        NodeOp::Sources => sources::snapshot().await,
+        NodeOp::Share if devices::managed() => devices::share(json!({"id":"user"})).await,
+        NodeOp::History => traffic::history_range(data).await,
+        NodeOp::Mark => sources::mark(data).await,
+        NodeOp::Edit => devices::edit(traffic, data).await,
+        NodeOp::DeviceShare => devices::share(data).await,
+        NodeOp::Share | NodeOp::Helper => helper::request(op, data).await,
+    }
+}
+
+fn controller_term(term: u64, current: Option<u64>) -> Result<(), ApiError> {
+    if current != Some(term) {
+        return Err(ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "当前面板已失去控制权，请找到当前控制节点并重新登录。",
+        ));
+    }
+    Ok(())
+}
+
+impl Panel {
+    fn active(&self) -> Result<(), ApiError> {
+        match &self.cluster {
+            Some(c) => controller_term(self.term, c.leader_term()),
+            None => Ok(()),
+        }
+    }
+
+    fn cluster(&self) -> Result<&cluster::Cluster, ApiError> {
+        self.cluster.as_ref().ok_or(invalid("未启用集群管理"))
+    }
+
+    async fn node(&self, h: &HeaderMap, op: &str, data: Value) -> Result<Value, ApiError> {
+        let local = self.cluster.as_ref().map(cluster::Cluster::id);
+        match node_target(h, local)? {
+            Some(id) => self.cluster()?.remote(id, op, data).await,
+            None => node_request(&self.traffic, op, data).await,
+        }
+    }
+}
+
 async fn read_api(
     State(p): State<Arc<Panel>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path(op): Path<String>,
     h: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
+    p.active()?;
     let request = p.access.request(&h, peer.ip()).ok_or_else(denied)?;
     if !p.auth.valid(session(&h, request.secure)) {
         return Err(denied());
     }
+    if node_allowed(&op, &Value::Null) {
+        return p.node(&h, &op, Value::Null).await.map(Json);
+    }
+    unscoped(&h)?;
     Ok(Json(match op.as_str() {
         "session" => json!({
             "version":VERSION,"secure":request.secure,
+            "cluster":p.cluster.is_some(),
             "panelPin":if request.tunneled {""} else {&p.pin},
         }),
-        "traffic" => p.traffic.snapshot(),
+        "cluster" => p.cluster()?.manage(json!({"action":"status"})).await?,
         "updates" => updates::check().await?,
-        "devices" => devices::list(&p.traffic).await?,
-        "sources" => sources::snapshot().await?,
         "login-audit" => p.audit.snapshot().await?,
-        "share" if devices::managed() => devices::share(json!({"id":"user"})).await?,
-        "config" | "status" | "share" | "logs" => helper::request(&op, Value::Null).await?,
         _ => return Err(invalid("未知操作")),
     }))
 }
@@ -128,6 +251,8 @@ async fn write_api(
     h: HeaderMap,
     payload: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Response, ApiError> {
+    // JSON extraction can outlive the term that accepted this connection.
+    p.active()?;
     let Some(request) = p.access.request(&h, peer.ip()) else {
         if op == "login" {
             return Err(ApiError(
@@ -147,6 +272,7 @@ async fn write_api(
             .ok_or(invalid("缺少密码"))
     };
     if op == "login" {
+        unscoped(&h)?;
         let password = field("password")?;
         let client = audit::Client::new(ip, &h, secure);
         let token = tokio::spawn(async move {
@@ -163,11 +289,14 @@ async fn write_api(
     if !p.auth.valid(token) {
         return Err(denied());
     }
+    if data.is_object() && node_allowed(&op, &data) {
+        return Ok(Json(p.node(&h, &op, data).await?).into_response());
+    }
+    unscoped(&h)?;
     match op.as_str() {
-        "traffic-history" => Ok(Json(traffic::history_range(data).await?).into_response()),
-        "source" => Ok(Json(sources::mark(data).await?).into_response()),
-        "device" => Ok(Json(devices::edit(&p.traffic, data).await?).into_response()),
-        "device-share" => Ok(Json(devices::share(data).await?).into_response()),
+        "cluster" if data["action"] != "promote" => {
+            Ok(Json(p.cluster()?.manage(data).await?).into_response())
+        }
         "logout" => {
             p.auth.logout(token);
             Ok(cookie("", secure))
@@ -179,7 +308,7 @@ async fn write_api(
                 .map_err(internal)??;
             Ok(cookie("", secure))
         }
-        "config" | "install" | "service" | "diagnose" if data.is_object() => {
+        "service" if data["action"] == "update-panel" => {
             Ok(Json(helper::request(&op, data).await?).into_response())
         }
         _ => Err(invalid("未知操作或请求格式错误")),
@@ -196,14 +325,21 @@ async fn asset(uri: Uri) -> Response {
     ([(header::CONTENT_TYPE, mime.as_ref())], file.contents()).into_response()
 }
 
-async fn headers(mut req: axum::http::Request<Body>, next: Next) -> Response {
+async fn headers(
+    State(panel): State<Arc<Panel>>,
+    mut req: axum::http::Request<Body>,
+    next: Next,
+) -> Response {
     // HTTP/2 carries :authority instead of Host.
     if let Some(authority) = req.uri().authority().cloned() {
         if let Ok(value) = HeaderValue::from_str(authority.as_str()) {
             req.headers_mut().insert(header::HOST, value);
         }
     }
-    let mut res = next.run(req).await;
+    let mut res = match panel.active() {
+        Ok(()) => next.run(req).await,
+        Err(error) => error.into_response(),
+    };
     let h = res.headers_mut();
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     h.insert(
@@ -218,7 +354,12 @@ async fn headers(mut req: axum::http::Request<Body>, next: Next) -> Response {
     res
 }
 
-async fn serve() -> Result<()> {
+async fn dashboard(
+    traffic: traffic::Traffic,
+    audit: Arc<audit::Audit>,
+    cluster: Option<cluster::Cluster>,
+    term: u64,
+) -> Result<()> {
     let address: SocketAddr = env::var("HY2_LISTEN")?.parse()?;
     let access = access::Access::from_env(address.ip())?;
     let tls = access.tls;
@@ -231,27 +372,80 @@ async fn serve() -> Result<()> {
     } else {
         String::new()
     };
-    let panel = Panel {
-        audit: audit::Audit::start(),
+    let panel = Arc::new(Panel {
+        audit,
         auth: auth::Auth::new(auth::PASSWORD.into())?,
-        traffic: traffic::start(),
+        traffic,
+        cluster,
+        term,
         access,
         pin,
-    };
+    });
     let app = Router::new()
         .route("/api/{op}", get(read_api).post(write_api))
         .fallback(get(asset))
         .layer(DefaultBodyLimit::max(8192))
-        .layer(middleware::from_fn(headers))
-        .with_state(Arc::new(panel))
+        .layer(middleware::from_fn_with_state(panel.clone(), headers))
+        .with_state(panel.clone())
         .into_make_service_with_connect_info::<SocketAddr>();
-    if tls {
-        let config = axum_server::tls_rustls::RustlsConfig::from_pem_file(CERT, KEY).await?;
-        axum_server::bind_rustls(address, config).serve(app).await?;
-    } else {
-        axum::serve(tokio::net::TcpListener::bind(address).await?, app).await?;
+    let handle = axum_server::Handle::new();
+    let server = async {
+        if tls {
+            let config = axum_server::tls_rustls::RustlsConfig::from_pem_file(CERT, KEY).await?;
+            if panel.active().is_ok() {
+                axum_server::bind_rustls(address, config)
+                    .handle(handle.clone())
+                    .serve(app)
+                    .await?;
+            }
+        } else if panel.cluster.is_none() {
+            axum::serve(tokio::net::TcpListener::bind(address).await?, app).await?;
+        } else if panel.active().is_ok() {
+            axum_server::bind(address)
+                .handle(handle.clone())
+                .serve(app)
+                .await?;
+        }
+        Ok(())
+    };
+    if panel.cluster.is_none() {
+        return server.await;
     }
-    Ok(())
+    tokio::pin!(server);
+    tokio::select! {
+        result = &mut server => result,
+        () = async {
+            while panel.active().is_ok() {
+                tokio::time::sleep(ROLE_INTERVAL).await;
+            }
+        } => {
+            // Stop accepting now; let a successful transfer finish its reply.
+            handle.graceful_shutdown(Some(Duration::from_secs(2)));
+            server.await
+        }
+    }
+}
+
+async fn serve() -> Result<()> {
+    let traffic = traffic::start();
+    let Some(cluster) = cluster::start(traffic.clone()).await? else {
+        return dashboard(traffic, audit::Audit::start(), None, 0).await;
+    };
+    // Keep the sampler, Raft and outbound agent alive across terms. Only a
+    // leader needs a Web configuration, password, or login audit worker.
+    let mut audit = None;
+    loop {
+        if let Some(term) = cluster.leader_term() {
+            let audit = audit.get_or_insert_with(audit::Audit::start);
+            if let Err(error) =
+                dashboard(traffic.clone(), audit.clone(), Some(cluster.clone()), term).await
+            {
+                eprintln!("面板监听失败，稍后重试：{error:#}");
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        }
+        tokio::time::sleep(ROLE_INTERVAL).await;
+    }
 }
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
@@ -270,8 +464,9 @@ async fn main() -> Result<()> {
             auth::save(auth::PASSWORD.as_ref(), line.trim_end_matches(['\r', '\n']))?;
         }
         Some("helper") => helper::run().await?,
+        Some("cluster") => cluster::cli::run(env::args().skip(2).collect()).await?,
         Some("serve") => serve().await?,
-        _ => anyhow::bail!("用法: hy2-panel serve|helper|password|version"),
+        _ => anyhow::bail!("用法: hy2-panel serve|cluster|helper|password|version"),
     }
     Ok(())
 }

@@ -13,7 +13,12 @@ include_dir = "0.7"
 mime_guess = "2"
 rand = "0.8"
 ring = "0.17"
-reqwest = { version = "0.12", default-features = false, features = ["json"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-manual-roots"] }
+hex = "0.4"
+protobuf = "2.28"
+raft = { version = "0.7", default-features = false, features = ["protobuf-codec"] }
+rcgen = "0.13"
+slog = "2"
 rusqlite = { version = "0.37", features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2"

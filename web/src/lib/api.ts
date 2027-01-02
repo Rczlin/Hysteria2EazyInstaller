@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useState } from 'react'
+import type { ClusterAction, ClusterStatus } from './cluster'
 import type { Updates } from './updates'
 
-export type Session = { version: string; secure: boolean; panelPin: string }
+export type Session = { version: string; secure: boolean; panelPin: string; cluster?: boolean }
 export type Status = {
   installed?: boolean; installing?: boolean; installBlocked?: boolean
   active: boolean; enabled: boolean; since: string; version: string; serverTime?: number
@@ -35,6 +36,7 @@ export type HistoryPage = {
 }
 export type Service = 'start' | 'stop' | 'restart' | 'backup' | 'restore' | 'update-core'
 type ReadAPI = {
+  cluster: ClusterStatus
   devices: { managed: boolean; devices: Device[] }
   sources: Sources
   'login-audit': LoginAudit
@@ -59,7 +61,19 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(op: string, body?: object, signal?: AbortSignal): Promise<T> {
+// A node switch loads a new document. Keep pending actions bound to this one.
+const nodeParam = typeof window === 'undefined' ? null : new URLSearchParams(window.location?.search).get('node')
+const pageNode = nodeParam && /^[1-9]\d*$/.test(nodeParam) ? nodeParam : undefined
+const nodeOperations: Record<string, true> = {
+  status: true, config: true, traffic: true, 'traffic-history': true, logs: true, share: true,
+  devices: true, 'device-share': true, sources: true, source: true, device: true, install: true, diagnose: true,
+}
+
+async function request<T>(op: string, body?: object, signal?: AbortSignal, node = pageNode): Promise<T> {
+  const headers: Record<string, string> = { 'X-HY2': '1' }
+  if (body) headers['Content-Type'] = 'application/json'
+  const nodeServiceAction = op === 'service' && body && 'action' in body && body.action !== 'update-panel'
+  if (node && (nodeServiceAction || nodeOperations[op] === true)) headers['X-HY2-Node'] = node
   const controller = new AbortController()
   const abort = () => controller.abort()
   const duration = op === 'service' || op === 'install' ? 400_000 : body ? 180_000
@@ -71,7 +85,7 @@ async function request<T>(op: string, body?: object, signal?: AbortSignal): Prom
   try {
     response = await fetch(`/api/${op}`, {
       method: body ? 'POST' : 'GET',
-      headers: body ? { 'X-HY2': '1', 'Content-Type': 'application/json' } : { 'X-HY2': '1' },
+      headers,
       body: body ? JSON.stringify(body) : undefined,
       cache: 'no-store', redirect: 'error', credentials: 'same-origin',
       signal: controller.signal,
@@ -103,7 +117,18 @@ async function request<T>(op: string, body?: object, signal?: AbortSignal): Prom
   return data
 }
 
+// Dialogs can live outside the inert node shell. Check the document's current
+// selection at submission time, even for confirmations opened before a poll.
+let nodeWriteError = ''
+export function useNodeWriteGuard(error: string) {
+  useLayoutEffect(() => {
+    nodeWriteError = error
+    return () => { nodeWriteError = '' }
+  }, [error])
+}
+
 export function post<K extends keyof WriteAPI>(op: K, body: WriteAPI[K]) {
+  if (nodeWriteError && op !== 'logout' && op !== 'login') return Promise.reject(new Error(nodeWriteError))
   return request<K extends 'diagnose' ? { text: string } : K extends 'device' ? { id?: string; kick?: boolean } : object>(op, body)
 }
 
@@ -113,6 +138,14 @@ export function session(signal?: AbortSignal) {
 
 export function checkUpdates() {
   return request<Updates>('updates')
+}
+
+export function clusterAction(data: ClusterAction): Promise<{ ticket?: string; expires?: number }> {
+  return request('cluster', data)
+}
+
+export function nodeService(id: string, action: Service): Promise<object> {
+  return request('service', { action }, undefined, id)
 }
 
 export function useHistory(range: TrafficRange, live: boolean, after: string) {
@@ -139,7 +172,7 @@ export function message(error: unknown) {
 
 export function useQuery<K extends keyof ReadAPI>(op: K, interval = 0) {
   const fetchData = useCallback((signal: AbortSignal) => request<ReadAPI[K]>(op, undefined, signal), [op])
-  return useData(fetchData, interval)
+  return useData(fetchData, interval, 0, op === 'cluster')
 }
 
 export function useShare(id?: string) {
@@ -149,7 +182,9 @@ export function useShare(id?: string) {
   return useData(fetchData, 0)
 }
 
-function useData<T>(fetchData: (signal: AbortSignal) => Promise<T>, interval: number, debounce = 0) {
+export type QueryState<T> = { data: T | undefined; error: string; pending: boolean; refresh: () => void }
+
+function useData<T>(fetchData: (signal: AbortSignal) => Promise<T>, interval: number, debounce = 0, retainOnError = false): QueryState<T> {
   const [revision, setRevision] = useState(0)
   const [data, setData] = useState<T>()
   const [error, setError] = useState('')
@@ -169,7 +204,7 @@ function useData<T>(fetchData: (signal: AbortSignal) => Promise<T>, interval: nu
         }
       } catch (e) {
         if (!signal.aborted) {
-          setData(undefined)
+          if (!retainOnError) setData(undefined)
           setError(message(e))
         }
       } finally {
@@ -184,7 +219,7 @@ function useData<T>(fetchData: (signal: AbortSignal) => Promise<T>, interval: nu
     }
     void load()
     return () => controller.abort()
-  }, [fetchData, revision, debounce])
+  }, [fetchData, revision, debounce, retainOnError])
 
   useEffect(() => {
     if (pending || !interval) return
