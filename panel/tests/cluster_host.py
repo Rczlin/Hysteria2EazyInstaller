@@ -56,17 +56,18 @@ def _address():
 
 
 class Host:
-    def __init__(self, binary: str, name: str):
+    def __init__(self, binary: str, name: str, *, mounts=(), tunnel_host=''):
         self.name = name
         self.addr = _address()
         self.listen = _address()
         self.url = f"http://{self.listen}"
-        self._env = dict(os.environ, HY2_LISTEN=self.listen, HY2_TLS="0")
+        self._env = dict(os.environ, HY2_LISTEN=self.listen, HY2_TLS="0", HY2_TUNNEL_HOST=tunnel_host)
         self._http = build_opener(ProxyHandler({}), HTTPCookieProcessor(CookieJar()))
         self._password = secrets.token_urlsafe(24)
         self._server = None
         self._state = tempfile.TemporaryDirectory(prefix="hy2-panel-")
-        cluster = Path(self._state.name, "cluster")
+        self.state = Path(self._state.name)
+        cluster = self.state / "cluster"
         self.identity_path = cluster / "identity.json"
         self.pending_path = cluster / "pending.json"
         self._command = [
@@ -80,8 +81,10 @@ class Host:
             "--dir", "/etc/hy2-panel",
             "--bind", self._state.name, "/var/lib/hy2-panel",
             "--dir", "/tmp",
-            "--ro-bind", binary, "/hy2", "--", "/hy2",
         ]
+        for source, destination in mounts:
+            self._command.extend(("--ro-bind", str(source), destination))
+        self._command.extend(("--ro-bind", binary, "/hy2", "--", "/hy2"))
         self._run("password", stdin=self._password)
 
     def _run(self, *args, stdin=""):
@@ -175,7 +178,8 @@ class Host:
             data = json.dumps(body).encode()
         request = Request(self.url + path, data=data, headers=headers)
         try:
-            return self._http.open(request, timeout=4)
+            timeout = 15 if path in ("/api/cluster-probe", "/api/cluster-setup", "/api/source") else 4
+            return self._http.open(request, timeout=timeout)
         except HTTPError as error:
             with error:
                 if path == "/api/cluster-setup":

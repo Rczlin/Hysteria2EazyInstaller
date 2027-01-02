@@ -113,6 +113,62 @@ impl Network {
 }
 
 #[test]
+fn leader_epoch_survives_renewal_but_not_an_unobserved_same_term_expiry() {
+    let mut net = Network::new();
+    let node = net.nodes.get_mut(&1).unwrap();
+    let (tx, rx) = mpsc::channel(1);
+    let (publish, view) = watch::channel(node.view(net.now, None));
+    let consensus = Consensus { tx, view };
+    let term = consensus.view.borrow().local_term.unwrap();
+    let first = consensus.leader_epoch().unwrap();
+
+    net.now += PROBE;
+    node.drive(net.now).unwrap();
+    publish.send_modify(|view| *view = node.view(net.now, Some(view)));
+    assert_eq!(consensus.leader_epoch(), Some(first));
+
+    // Renew exactly at expiry, with no intervening publication or reader.
+    net.now += LEASE;
+    node.drive(net.now).unwrap();
+    publish.send_modify(|view| *view = node.view(net.now, Some(view)));
+    assert_eq!(consensus.view.borrow().local_term, Some(term));
+    assert!(consensus.leader_epoch().unwrap() > first);
+
+    drop(rx);
+    assert_eq!(consensus.leader_epoch(), None);
+}
+
+#[test]
+fn leader_epoch_fences_revocation_and_term_changes_before_expiry() {
+    let mut net = Network::new();
+    let node = net.nodes.get_mut(&1).unwrap();
+    let (tx, _rx) = mpsc::channel(1);
+    let (publish, view) = watch::channel(node.view(net.now, None));
+    let consensus = Consensus { tx, view };
+    let first = consensus.leader_epoch().unwrap();
+    let term = node.raw.raft.term;
+
+    node.revoke();
+    publish.send_modify(|view| *view = node.view(net.now, Some(view)));
+    node.drive(net.now).unwrap();
+    publish.send_modify(|view| *view = node.view(net.now, Some(view)));
+    assert_eq!(consensus.view.borrow().local_term, Some(term));
+    let resumed = consensus.leader_epoch().unwrap();
+    assert!(resumed > first);
+
+    node.revoke();
+    node.raw.raft.become_follower(term, 0);
+    node.raw.campaign().unwrap();
+    node.drive(net.now).unwrap();
+    publish.send_modify(|view| *view = node.view(net.now, Some(view)));
+    assert!(consensus.view.borrow().local_term.unwrap() > term);
+    assert!(consensus.leader_epoch().unwrap() > resumed);
+
+    publish.send_modify(|view| view.expires = Instant::now());
+    assert_eq!(consensus.leader_epoch(), None);
+}
+
+#[test]
 fn join_carries_founder_and_prior_agents_and_restart_never_reseeds() {
     let mut net = Network::new();
     let mut agent = member(4);
@@ -231,7 +287,7 @@ fn rebooted_majority_cannot_elect_during_the_isolated_leaders_lease() {
     }
     net.now += LEASE - TICK;
     assert_eq!(
-        isolated.view(net.now).local_term,
+        isolated.view(net.now, None).local_term,
         Some(isolated.raw.raft.term)
     );
     assert!(
@@ -254,7 +310,7 @@ fn rebooted_majority_cannot_elect_during_the_isolated_leaders_lease() {
         assert!(voter.drive(net.now).unwrap().is_empty());
     }
     net.ticks(1);
-    assert!(isolated.view(net.now).local_term.is_none());
+    assert!(isolated.view(net.now, None).local_term.is_none());
     net.nodes
         .get_mut(&2)
         .unwrap()
@@ -272,7 +328,7 @@ fn isolated_transferor_is_fenced_before_timeout_now_is_delivered() {
     net.change(1, Change::Prefer(2));
     let mut old = net.nodes.remove(&1).unwrap();
     old.request(Action::Transfer(2), net.now).unwrap();
-    assert!(old.view(net.now).local_term.is_none());
+    assert!(old.view(net.now, None).local_term.is_none());
     let handoff = old
         .drive(net.now)
         .unwrap()
@@ -286,7 +342,7 @@ fn isolated_transferor_is_fenced_before_timeout_now_is_delivered() {
         .unwrap();
     net.pump();
     assert_eq!(net.nodes[&2].leader(net.now), Some(2));
-    assert!(old.view(net.now).local_term.is_none());
+    assert!(old.view(net.now, None).local_term.is_none());
 }
 
 #[test]
@@ -303,11 +359,11 @@ fn failed_transfer_needs_a_new_quorum_proof() {
         .request(Action::Transfer(3), net.now)
         .unwrap();
     net.ticks(ELECTION - 1);
-    assert!(net.nodes[&1].view(net.now).local_term.is_none());
+    assert!(net.nodes[&1].view(net.now, None).local_term.is_none());
     let other = net.nodes.remove(&2).unwrap();
     net.ticks(1);
     assert!(net.nodes[&1].outcome(&goal, net.now).unwrap().is_err());
-    assert!(net.nodes[&1].view(net.now).local_term.is_none());
+    assert!(net.nodes[&1].view(net.now, None).local_term.is_none());
     net.nodes.insert(2, other);
     net.ticks(8);
     assert_eq!(net.nodes[&1].leader(net.now), Some(1));
@@ -423,7 +479,7 @@ fn stale_voter_accepts_only_a_corroborated_leaders_snapshot() {
     net.pump();
     let leader = &net.nodes[&4];
     let (tx, _rx) = mpsc::channel(1);
-    let (_publish, view) = watch::channel(leader.view(net.now));
+    let (_publish, view) = watch::channel(leader.view(net.now, None));
     let consensus = Consensus { tx, view };
     assert!(consensus.snapshot_for(5).is_err());
     let snapshot = decode(consensus.snapshot_for(3).unwrap()).unwrap();

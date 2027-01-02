@@ -146,11 +146,15 @@ type ClusterSetupAction =
   | { action: 'recover' }
 
 function getClusterSetup(signal: AbortSignal) {
-  return request<{ name: string; addr: string; pending: boolean }>('cluster-setup', undefined, signal)
+  return request<{ name: string; addr: string; directAddr: string; proxyAddr: string; pending: boolean }>('cluster-setup', undefined, signal)
 }
 
 export function useClusterSetup() {
   return useData(getClusterSetup, 0)
+}
+
+export function probeCluster(addr: string): Promise<{ ok: boolean }> {
+  return request('cluster-probe', { addr })
 }
 
 export function setupCluster(data: ClusterSetupAction) {

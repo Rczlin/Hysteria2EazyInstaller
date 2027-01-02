@@ -1,11 +1,15 @@
+mod address;
 mod broker;
 mod catchup;
 pub(crate) mod cli;
 mod consensus;
 mod management;
+pub(crate) mod probe;
+pub(crate) mod tunnel;
 mod wire;
 
 use crate::traffic::Traffic;
+pub(crate) use address::Address;
 use anyhow::{Context, Result, bail, ensure};
 use broker::Broker;
 use consensus::Consensus;
@@ -15,10 +19,9 @@ use rustls::{client::verify_server_name, pki_types::CertificateDer, server::Pars
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     env, fs,
     io::ErrorKind,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
     os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -30,7 +33,7 @@ pub struct Member {
     pub id: u64,
     pub name: String,
     pub group: String,
-    pub addr: Option<SocketAddr>,
+    pub addr: Option<Address>,
     pub cert: String,
     pub key: String,
 }
@@ -43,6 +46,14 @@ pub struct Registry {
 }
 
 impl Registry {
+    fn unique_proxy_origins(&self) -> bool {
+        let mut seen = HashSet::new();
+        self.members.values().all(|member| match &member.addr {
+            Some(Address::Proxy(origin)) => seen.insert(origin),
+            _ => true,
+        })
+    }
+
     fn peer_view(&self, local: u64, from: u64, leader: Option<u64>) -> Result<Value> {
         let voter = |id: &u64| self.members.get(id).is_some_and(|m| m.addr.is_some());
         ensure!(
@@ -112,17 +123,6 @@ pub fn valid_member(m: &Member) -> bool {
     {
         return false;
     }
-    if let Some(addr) = m.addr {
-        let ip = addr.ip();
-        if addr.port() == 0
-            || ip.is_unspecified()
-            || ip.is_multicast()
-            || ip == IpAddr::V4(Ipv4Addr::BROADCAST)
-            || matches!(addr, SocketAddr::V6(a) if a.scope_id() != 0 || a.ip().to_ipv4_mapped().is_some())
-        {
-            return false;
-        }
-    }
     let Ok(der) = hex::decode(&m.cert) else {
         return false;
     };
@@ -130,8 +130,10 @@ pub fn valid_member(m: &Member) -> bool {
     let Ok(parsed) = ParsedCertificate::try_from(&cert) else {
         return false;
     };
-    m.addr
-        .is_none_or(|addr| verify_server_name(&parsed, &addr.ip().into()).is_ok())
+    m.addr.as_ref().is_none_or(|addr| {
+        addr.server_name()
+            .is_ok_and(|name| verify_server_name(&parsed, &name).is_ok())
+    })
 }
 
 pub fn dir() -> PathBuf {
@@ -146,6 +148,7 @@ fn validate_identity(identity: &Identity) -> Result<()> {
             && canonical_hex(&identity.cluster)
             && valid_member(&identity.me)
             && identity.seed.members.get(&identity.me.id) == Some(&identity.me)
+            && identity.seed.unique_proxy_origins()
             && identity.seed.members.values().any(|m| m.addr.is_some()),
         "invalid cluster identity"
     );
@@ -210,6 +213,7 @@ pub fn save(identity: &Identity) -> Result<()> {
 pub struct Cluster {
     identity: Arc<Identity>,
     consensus: Option<Consensus>,
+    proxy_router: Option<axum::Router>,
     traffic: Traffic,
     broker: Broker,
     leadership: Arc<Mutex<Leadership>>,
@@ -217,6 +221,10 @@ pub struct Cluster {
 }
 
 impl Cluster {
+    pub(crate) fn proxy_router(&self) -> Option<axum::Router> {
+        self.proxy_router.clone()
+    }
+
     pub fn id(&self) -> u64 {
         self.identity.me.id
     }
@@ -283,9 +291,10 @@ pub async fn start(traffic: Traffic) -> Result<Option<Cluster>> {
     } else {
         None
     };
-    let cluster = Cluster {
+    let mut cluster = Cluster {
         identity: Arc::new(identity),
         consensus,
+        proxy_router: None,
         traffic: traffic.clone(),
         broker: Broker::new(),
         leadership: Arc::default(),
@@ -298,7 +307,12 @@ pub async fn start(traffic: Traffic) -> Result<Option<Cluster>> {
             let server = server.clone();
             Box::pin(async move { server.receive(from, &op, data).await })
         });
-        wire::serve(&cluster.identity, lookup, handler).await?;
+        if matches!(cluster.identity.me.addr, Some(Address::Proxy(_))) {
+            // The wire router and its replay cache outlive dashboard leadership terms.
+            cluster.proxy_router = Some(wire::router(&cluster.identity, lookup, handler)?);
+        } else {
+            wire::serve(&cluster.identity, lookup, handler).await?;
+        }
     }
     cli::serve(cluster.clone()).await?;
     if let Some(consensus) = &cluster.consensus {
@@ -317,6 +331,39 @@ pub async fn start(traffic: Traffic) -> Result<Option<Cluster>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_voters_must_have_distinct_proxy_origins() {
+        let mut identity =
+            wire::identity("hk".into(), Some("https://hk.example.com".parse().unwrap())).unwrap();
+        let mut peer = wire::identity(
+            "other".into(),
+            Some("https://HK.example.com:443/".parse().unwrap()),
+        )
+        .unwrap()
+        .me;
+        peer.id = identity.me.id % MAX_ID + 1;
+        identity.seed.members.insert(peer.id, peer.clone());
+        assert!(validate_identity(&identity).is_err());
+        peer.addr = Some("https://hk.example.com:8443".parse().unwrap());
+        identity.seed.members.insert(peer.id, peer);
+        validate_identity(&identity).unwrap();
+    }
+
+    #[test]
+    fn voter_certificates_must_cover_the_advertised_ip_or_proxy_name() {
+        for (addr, wrong) in [
+            ("https://hk.example.com:8443", "https://us.example.com"),
+            ("192.0.2.1:9443", "192.0.2.2:9443"),
+        ] {
+            let mut member = wire::identity("voter".into(), Some(addr.parse().unwrap()))
+                .unwrap()
+                .me;
+            assert!(valid_member(&member));
+            member.addr = Some(wrong.parse().unwrap());
+            assert!(!valid_member(&member));
+        }
+    }
 
     #[test]
     fn a_registered_voter_can_recover_the_roster_without_a_leader() {
@@ -366,7 +413,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("cluster");
         let address = Some("127.0.0.1:9443".parse().unwrap());
-        let first = wire::identity("original".into(), address).unwrap();
+        let first = wire::identity("original".into(), address.clone()).unwrap();
         let second = wire::identity("other".into(), address).unwrap();
         persist(&path, &first).unwrap();
         assert!(persist(&path, &second).is_err());

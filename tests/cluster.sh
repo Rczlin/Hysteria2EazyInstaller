@@ -81,16 +81,23 @@ set -eu
 case $1 in
     installer) cat "$root/installer" ;;
     version) echo current ;;
-    password) cat > "$work/data/password" ;;
+    password) touch "$work/password-called"; cat > "$work/data/password" ;;
     check-auth) [[ -s $work/data/devices.bin ]] ;;
     cluster)
+        work=${HY2_CLUSTER_DIR%/data/cluster}
         [[ $USER == hy2-panel && $HY2_CLUSTER_DIR == "$work/data/cluster" ]]
         identity=$HY2_CLUSTER_DIR/identity.json
         pending=$HY2_CLUSTER_DIR/pending.json
+        if [[ -e $work/probe && ( $2 == init || $2 == join || $2 == recover ) ]]; then
+            [[ -z ${HY2_UNRELATED:-} && ! -e $work/running ]]
+            printf '%s\n' "$HY2_LISTEN" "$HY2_TLS" "$HY2_HOST" "${HY2_TUNNEL_HOST:-}" "$HY2_IP_HOSTS" "$HY2_PROTOCOL" | cmp - "$work/probe"
+        fi
         case $2 in
             join|init)
                 [[ ! -e $work/running && ! -e $identity && ! -e $pending ]]
                 if [[ $2 == join ]]; then IFS= read -r ticket; [[ $ticket == fixture-ticket ]] || exit 1; fi
+                if [[ ${4:-} == auto ]]; then set -- "$1" "$2" "$3" "https://${HY2_TUNNEL_HOST:?}"; fi
+                if [[ ${4:-} == https://* && -e $work/unreachable ]]; then exit 1; fi
                 mkdir -p "$work/data/cluster"
                 if [[ $2 == join && $# == 4 && -e $work/lost ]]; then
                     printf '%s\n' "$3" "$4" > "$pending"
@@ -101,7 +108,10 @@ case $1 in
             leave) [[ ! -e $work/running ]]; rm -f "$identity" "$pending" ;;
             port)
                 endpoint=$(tail -1 "$identity")
-                if [[ $endpoint == agent ]]; then echo 0; else echo "${endpoint##*:}"; fi ;;
+                if [[ $endpoint == agent || $endpoint == https://* ]]; then echo 0; else echo "${endpoint##*:}"; fi ;;
+            origin)
+                endpoint=$(tail -1 "$identity")
+                if [[ $endpoint == https://* ]]; then echo "$endpoint"; fi ;;
             status) [[ -e $work/running ]]; cat "$identity" ;;
             edit) [[ -e $work/running && $# == 5 ]]; printf '%s\n' "$3" "$4" "$5" ;;
             *) exit 1 ;;
@@ -152,6 +162,82 @@ touch "$work/busy"
 main cluster join agent <<< fixture-ticket >/dev/null
 grep -Fxq 'HY2_LISTEN=127.0.0.1:8445' "$PANEL_DIR/panel.env" || fail 'did not select a free loopback listener'
 [[ $(<"$work/starts") == cluster ]] || fail 'fallback listener served Web during enrollment'
+
+# Reject malformed endpoints before installing a runtime or interrupting Web.
+fixture proxy
+for address in http://hk.example.org https://localhost https://192.0.2.1 https://user@hk.example.org \
+               https://hk.example.org/path 'https://hk.example.org?x' https://hk.example.org#x \
+               https://hk.example.org:0 https://hk.example.org:65536 https://bad..example.org \
+               https://-bad.example.org hk.example.org:9443 999.0.2.1:9443 '[:::]:9443'; do
+    reject cluster join bad "$address" <<< fixture-ticket
+done
+[[ ! -e $HY2_CMD && ! -e $work/starts ]] || fail 'invalid address caused an install'
+cluster_endpoint '[2001:db8::1]:9443' || fail 'rejected direct IPv6 voter'
+cluster_endpoint https://hk.example.org:8443 || fail 'blocked external port matching local listener'
+
+touch "$work/unreachable"
+reject cluster join proxy https://hk.example.org <<< fixture-ticket
+[[ ! -e $PANEL_DIR && ! -e $work/starts && ! -e $PANEL_UNIT ]] || fail 'failed proxy probe left an installed panel'
+rm "$work/unreachable"
+
+# A proxy may already forward to the fresh loopback default. Ambient settings
+# must never change the probe. First authorizing that same host is safe.
+printf '127.0.0.1:8443\n0\n127.0.0.1\n\n0\nauto\n' > "$work/probe"
+HY2_LISTEN=0.0.0.0:7000 HY2_HOST=hostile.test HY2_TLS=1 HY2_TUNNEL_HOST=hostile.test HY2_UNRELATED=private HY2_IP_HOSTS=1 \
+    main cluster join proxy https://hk.example.org <<< fixture-ticket >/dev/null
+[[ $(main cluster status) == $'proxy\nhttps://hk.example.org' && $(<"$work/starts") == cluster ]] || fail 'fresh proxy exposed Web or lost origin'
+reject panel tunnel other.example.org
+main panel tunnel hk.example.org >/dev/null
+grep -Fxq 'HY2_TUNNEL_HOST=hk.example.org' "$PANEL_DIR/panel.env" || fail 'could not authorize existing proxy host'
+cp "$PANEL_DIR/panel.env" "$work/original"
+reject panel listen <<< $'8443\n1\n3'
+reject panel listen <<< $'7443\n1\n'
+cmp "$work/original" "$PANEL_DIR/panel.env"
+main cluster leave <<< y >/dev/null
+main panel stop >/dev/null
+main panel listen <<< $'7443\n1\n3' >/dev/null
+main panel tunnel hk.example.org >/dev/null
+touch "$work/running" "$work/helper"
+printf '127.0.0.1:7443\n1\n127.0.0.1\nhk.example.org\n0\nhttps\n' > "$work/probe"
+ln -s "$PANEL_DATA/password" "$PANEL_DIR/cluster-access.json"
+rm "$work/password-called"
+reject panel reset <<< $'Replacement+123\nReplacement+123'
+[[ ! -e $work/password-called && -e $work/running ]] || fail 'unsafe Access file allowed password reset on a running panel'
+reject cluster init hk auto
+[[ -e $work/running && ! -e $identity ]] || fail 'accepted a linked credential file'
+rm "$PANEL_DIR/cluster-access.json"
+printf '{"https://hk.example.org":{"id":"client","secret":"private-value"}}\n' > "$PANEL_DIR/cluster-access.json"
+chmod 600 "$PANEL_DIR/cluster-access.json"
+cp "$PANEL_DIR/cluster-access.json" "$work/credentials"
+touch "$work/unreachable"
+reject cluster init hk auto
+[[ -e $work/running && ! -e $identity && ! -e $pending ]] || fail 'failed probe did not restore standalone Web'
+if grep -Fq private-value "$work/error"; then fail 'leaked Access credentials'; fi
+rm "$work/unreachable"
+main cluster init hk auto >/dev/null
+[[ $(main cluster status) == $'hk\nhttps://hk.example.org' ]] || fail 'auto ignored installed tunnel'
+cp "$PANEL_DIR/panel.env" "$work/original"
+reject panel tunnel off
+reject panel tunnel other.example.org
+reject panel listen <<< $'7443\n2\n'
+cmp "$work/original" "$PANEL_DIR/panel.env"
+main cluster leave <<< y >/dev/null
+touch "$work/lost"
+reject cluster join hk auto <<< fixture-ticket
+[[ -s $pending && ! -e $work/running ]] || fail 'failed to preserve pending proxy voter'
+reject panel tunnel off
+rm "$work/lost"
+HY2_TUNNEL_HOST=hostile.test HY2_UNRELATED=private main cluster recover >/dev/null
+[[ $(main cluster status) == $'hk\nhttps://hk.example.org' ]] || fail 'proxy recovery failed'
+cmp "$work/credentials" "$PANEL_DIR/cluster-access.json"
+[[ $(stat -c %a "$PANEL_DIR/cluster-access.json") == 640 ]] || fail 'incorrect Access credentials permissions'
+
+# A pre-provisioned file isn't an installer-owned directory to roll back.
+fixture credentials
+mkdir "$PANEL_DIR"
+printf '{}\n' > "$PANEL_DIR/cluster-access.json"
+reject cluster join agent <<< expired
+[[ $(<"$PANEL_DIR/cluster-access.json") == '{}' ]] || fail 'lost pre-provisioned credentials'
 
 # Keep the only copy of the private keys if a second voter's receipt is lost.
 fixture receipt

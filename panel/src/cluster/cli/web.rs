@@ -1,8 +1,9 @@
 use super::{
-    INVALID_TICKET, PENDING, Ticket, check_endpoint, decode_ticket, endpoint, enroll, recover,
-    regular_file,
+    Address, INVALID_TICKET, PENDING, Ticket, check_address, decode_ticket, endpoint, enroll,
+    recover, regular_file, validate_candidate,
 };
 use crate::{ApiError, cluster, invalid};
+use anyhow::{Context, ensure};
 use axum::http::StatusCode;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -18,6 +19,10 @@ use tokio::{
 
 fn panel_listen() -> Option<SocketAddr> {
     env::var("HY2_LISTEN").ok().and_then(|s| s.parse().ok())
+}
+
+pub(super) fn panel_port() -> u16 {
+    panel_listen().map_or(0, |addr| addr.port())
 }
 
 pub(super) fn reserved(port: u16, panel: u16) -> bool {
@@ -94,20 +99,72 @@ async fn suggested_addr(
     check(listen.ip()).or_else(|| outbound_ip().and_then(check))
 }
 
-pub(crate) async fn setup_info(host: Option<&str>) -> Value {
-    let hostname = fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
-    let name = hostname.trim();
-    let addr = match panel_listen() {
-        Some(listen) => suggested_addr(host, listen, can_bind).await,
-        None => None,
+fn tunnel_host() -> Option<String> {
+    env::var_os("HY2_TUNNEL_HOST")
+        .filter(|host| !host.is_empty())
+        .map(|host| host.into_string().unwrap_or_default())
+}
+
+fn tunnel_addr(host: &str) -> anyhow::Result<Address> {
+    ensure!(crate::access::domain(host), "请检查 HY2_TUNNEL_HOST 域名");
+    endpoint(&format!("https://{host}"))
+}
+
+pub(super) async fn auto_addr() -> anyhow::Result<Address> {
+    if let Some(host) = tunnel_host() {
+        return tunnel_addr(&host);
     }
-    .map(|a| a.to_string())
-    .unwrap_or_default();
+    let host = env::var("HY2_HOST").ok();
+    let listen = panel_listen().unwrap_or_else(|| SocketAddr::from(([0; 4], 0)));
+    suggested_addr(host.as_deref(), listen, can_bind)
+        .await
+        .map(Address::Direct)
+        .context("找不到可用的直连地址，请指定 HTTPS 代理地址或本机 IP:端口")
+}
+
+fn setup_defaults(
+    name: &str,
+    direct: Option<SocketAddr>,
+    tunnel: Option<&str>,
+    pending: bool,
+) -> Value {
+    let direct = direct.map(|addr| addr.to_string()).unwrap_or_default();
+    let proxy = match tunnel.map(tunnel_addr) {
+        Some(Ok(Address::Proxy(origin))) => origin,
+        _ => String::new(),
+    };
     json!({
         "name": if cluster::valid_labels(name, "") { name } else { "" },
-        "addr": addr,
-        "pending": pending(),
+        "addr": if tunnel.is_some() { &proxy } else { &direct },
+        "directAddr": direct,
+        "proxyAddr": proxy,
+        "pending": pending,
     })
+}
+
+pub(crate) async fn setup_info(host: Option<&str>) -> Value {
+    let hostname = fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
+    let direct = match panel_listen() {
+        Some(listen) => suggested_addr(host, listen, can_bind).await,
+        None => None,
+    };
+    setup_defaults(hostname.trim(), direct, tunnel_host().as_deref(), pending())
+}
+
+pub(crate) async fn web_probe(data: Value) -> Result<Value, ApiError> {
+    let Some(addr @ Address::Proxy(_)) = data
+        .as_object()
+        .filter(|body| body.len() == 1)
+        .and_then(|body| body.get("addr"))
+        .and_then(Value::as_str)
+        .and_then(|text| endpoint(text).ok())
+    else {
+        return Err(invalid(
+            "请填写 HTTPS 代理地址，例如 https://hk.example.com",
+        ));
+    };
+    check_address(&addr, false).await.map_err(invalid)?;
+    Ok(json!({"ok":true}))
 }
 
 #[derive(Deserialize)]
@@ -129,7 +186,7 @@ enum Action {
 
 struct Enrollment {
     name: String,
-    addr: Option<SocketAddr>,
+    addr: Option<Address>,
     ticket: Option<Ticket>,
 }
 
@@ -150,37 +207,25 @@ fn prepare(data: Value, panel: u16) -> Result<Option<Enrollment>, ApiError> {
         .as_deref()
         .map(endpoint)
         .transpose()
-        .map_err(|_| invalid("请填写本机具体 IP:端口 或 [IPv6]:端口"))?;
-    if let Some(addr) = addr {
-        if reserved(addr.port(), panel) {
-            return Err(invalid("集群端口不能使用面板端口、19998 或 19999"));
-        }
-        if let Some(inviter) = ticket.as_ref().and_then(|(_, voter, _)| voter.addr) {
-            if addr == inviter {
-                return Err(invalid("候选节点不能与控制节点使用同一地址"));
-            }
-            if addr.ip().is_loopback() && !inviter.ip().is_loopback() {
-                return Err(invalid("请使用控制节点可访问的本机 IP，不能使用回环地址"));
-            }
-        }
+        .map_err(|_| invalid("请填写 https://完整域名[:端口]、本机 IP:端口 或 [IPv6]:端口"))?;
+    if let Some(addr) = &addr {
+        validate_candidate(addr, ticket.as_ref(), panel).map_err(invalid)?;
     }
     Ok(Some(Enrollment { name, addr, ticket }))
 }
 
 pub(crate) async fn web_setup(data: Value) -> Result<Value, ApiError> {
-    let port = panel_listen().map_or(0, |addr| addr.port());
-    let Some(request) = prepare(data, port)? else {
-        return recover(Some(port))
+    let Some(request) = prepare(data, panel_port())? else {
+        return recover(false)
             .await
-            .map_err(|_| invalid("恢复失败，请检查本机端口、邀请节点连通性及成员列表后重试恢复"));
+            .map_err(|_| invalid("恢复失败，请检查本机端口、代理回源、Access 凭据、邀请节点连通性及成员列表后重试恢复"));
     };
-    if let Some(addr) = request.addr {
-        check_endpoint(addr)
-            .await
-            .map_err(|_| invalid("无法监听候选节点地址，请检查本机 IP、端口占用和权限"))?;
+    if let Some(addr) = &request.addr {
+        check_address(addr, false).await.map_err(invalid)?;
     }
     let join = request.ticket.is_some();
-    enroll(request.name, request.addr, request.ticket, true)
+    let proxy_join = join && matches!(request.addr, Some(Address::Proxy(_)));
+    enroll(request.name, request.addr, request.ticket, false)
         .await
         .map_err(|_| {
             if pending() {
@@ -188,8 +233,10 @@ pub(crate) async fn web_setup(data: Value) -> Result<Value, ApiError> {
                     StatusCode::CONFLICT,
                     "加入结果待确认，请刷新页面后在集群设置中恢复加入",
                 )
+            } else if proxy_join {
+                invalid(super::PROXY_JOIN_FAILED)
             } else if join {
-                invalid("加入失败，请检查控制节点连通性、版本、邀请有效期及成员列表后重试")
+                invalid("加入失败，请检查控制节点连通性、代理回源、Access 凭据、版本、邀请有效期及成员地址是否重复")
             } else {
                 invalid("创建失败，请检查本机集群目录、权限及已有状态")
             }
@@ -200,6 +247,57 @@ pub(crate) async fn web_setup(data: Value) -> Result<Value, ApiError> {
 mod tests {
     use super::*;
     use crate::cluster::{cli::invitation, token, wire};
+
+    #[test]
+    fn setup_prefers_tunnel_even_with_a_usable_direct_address() {
+        let direct = Some("10.0.0.9:9443".parse().unwrap());
+        let defaults = setup_defaults("node", direct, Some("HK.example.org"), false);
+        assert_eq!(defaults["addr"], "https://hk.example.org");
+        assert_eq!(defaults["proxyAddr"], "https://hk.example.org");
+        assert_eq!(defaults["directAddr"], "10.0.0.9:9443");
+        let no_tunnel = setup_defaults("node", direct, None, false);
+        assert_eq!(no_tunnel["addr"], "10.0.0.9:9443");
+        assert_eq!(no_tunnel["proxyAddr"], "");
+        let invalid = setup_defaults("node", direct, Some("secret@example.org"), false);
+        assert_eq!(invalid["addr"], "");
+        assert!(!invalid.to_string().contains("secret"));
+    }
+
+    #[tokio::test]
+    async fn probe_rejects_non_origins_and_credentials_without_echoing_inputs() {
+        for body in [
+            json!(["https://node.example.org"]),
+            json!({"addr":"127.0.0.1:9443"}),
+            json!({"addr":"http://node.example.org"}),
+            json!({"addr":"https://secret@node.example.org"}),
+            json!({"addr":"https://node.example.org/?secret"}),
+            json!({"addr":"https://node.example.org","secret":"password"}),
+        ] {
+            let error = web_probe(body).await.unwrap_err();
+            assert_eq!(error.0, StatusCode::BAD_REQUEST);
+            assert!(!error.1.contains("secret"));
+        }
+    }
+
+    #[test]
+    fn proxy_candidates_share_the_panel_port_but_not_the_issuer_origin() {
+        let origin = "https://first.example.org";
+        let inviter = wire::identity("host".into(), Some(origin.parse().unwrap())).unwrap();
+        let ticket = invitation(&inviter.cluster, &inviter.me, &token()).unwrap();
+        let join = |addr: &str| {
+            prepare(
+                json!({"action":"join","name":"node","ticket":ticket,"addr":addr}),
+                8443,
+            )
+        };
+        assert!(join("https://FIRST.example.org:443/").is_err());
+        let candidate = join("https://second.example.org:8443").unwrap().unwrap();
+        assert_eq!(
+            candidate.addr.unwrap().to_string(),
+            "https://second.example.org:8443"
+        );
+        assert!(join("192.0.2.1:9443").is_ok());
+    }
 
     #[tokio::test]
     async fn prefer_direct_panel_host_and_fall_back_to_listener() {
@@ -303,6 +401,7 @@ mod tests {
         for (host, local) in [
             ("192.0.2.1:9443", false),
             ("[2001:db8::1]:9443", false),
+            ("https://controller.example.org", false),
             ("127.0.0.1:9443", true),
             ("[::1]:9443", true),
         ] {

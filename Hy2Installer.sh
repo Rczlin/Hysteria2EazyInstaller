@@ -879,6 +879,31 @@ cluster_recovery_notice(){
     red '加入结果尚未确认，已保留本机密钥。请运行 hy2 cluster recover；仅在确认控制端没有登记本机后，才可运行 hy2 cluster leave。'
 }
 
+# A proxied voter depends on the panel listener even while another voter leads.
+cluster_guard_origin(){
+    local origin
+    if cluster_pending; then cluster_recovery_notice; return 1; fi
+    cluster_identity || return 0
+    if ! origin=$(HY2_CLUSTER_DIR="$PANEL_DATA/cluster" runuser -u hy2-panel -- "$PANEL_BIN" cluster origin); then
+        red '无法读取集群入口，请检查集群身份和面板版本。'; return 1
+    fi
+    # A fresh join may still need to authorize its existing Tunnel for Web.
+    if [[ -z ${HY2_TUNNEL_HOST:-} && -n ${1:-} && $origin == "https://${1:-}" ]]; then return 0; fi
+    if [[ -n $origin ]]; then
+        red "本机候选入口 $origin 依赖当前监听和域名。请先在控制端移除本机并执行 hy2 cluster leave，再更改设置。"
+        return 1
+    fi
+}
+
+cluster_access_permissions(){
+    local file="$PANEL_DIR/cluster-access.json"
+    [[ -e $file || -L $file ]] || return 0
+    if [[ ! -f $file || -L $file || $(stat -c %h -- "$file") != 1 ]] ||
+       ! chown root:hy2-panel "$file" || ! chmod 640 "$file"; then
+        red "请检查 $file，应为 root:hy2-panel 所有、权限 640 的普通文件。"; return 1
+    fi
+}
+
 require_standalone(){
     if cluster_identity; then
         red '本机仍在集群中，请先在控制端移除成员，再在本机运行 hy2 cluster leave。'
@@ -1112,7 +1137,7 @@ panel_prepare_listener() (
     mv -f -- "$tmp"/panel.* "$PANEL_DIR/" || exit 1
     if [[ $running == yes ]]; then
         systemctl restart hy2-panel && sleep 2 && systemctl is-active --quiet hy2-panel || exit 1
-        # Followers have no Web socket; even a leader must regain quorum first.
+        # Only proxy voters always bind the panel socket; others need quorum first.
         if ! cluster_enabled; then
             pid=$(systemctl show -p MainPID --value hy2-panel) || exit 1
             [[ $pid =~ ^[1-9][0-9]*$ && $(ss -Hltpn "sport = :$p") == *"pid=$pid,"* ]] || exit 1
@@ -1131,6 +1156,7 @@ panel_listen() (
     echo "当前监听 $HY2_LISTEN"
     panel_choose_listener && panel_check_listener_port || exit 1
     if [[ $listen:$p == "$HY2_LISTEN" && $protocol == "$HY2_PROTOCOL" ]]; then green '监听设置未变化'; exit 0; fi
+    cluster_guard_origin || exit 1
     echo "新监听 $listen:$p，协议 $protocol。运行中的 Web 面板将重启，需要重新登录。"
     if [[ -n $HY2_TUNNEL_HOST && $listen != 127.0.0.1 ]]; then
         yellow '切换到非本机监听将取消 Cloudflare Tunnel 域名授权。'
@@ -1138,13 +1164,17 @@ panel_listen() (
     panel_prepare_listener && panel_info
 )
 
+panel_domain(){
+    local LC_ALL=C label='[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?'
+    [[ ${#1} -le 253 && $1 =~ ^$label(\.$label)+$ && ${1##*.} =~ [a-zA-Z] ]]
+}
+
 panel_tunnel() (
     local LC_ALL=C HY2_LISTEN HY2_HOST HY2_TUNNEL_HOST='' HY2_PROTOCOL=auto p listen=127.0.0.1 domain
-    local label='[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?'
     [[ $# == 1 ]] || { red '用法：hy2 panel tunnel <完整域名|off>'; exit 1; }
     domain=${1,,}
     if [[ $domain == off ]]; then domain=''
-    elif [[ ${#domain} -gt 253 || ! $domain =~ ^$label(\.$label)+$ || ! ${domain##*.} =~ [a-z] ]]; then
+    elif ! panel_domain "$domain"; then
         red '请填写完整域名，例如 panel.example.com，勿带协议、端口或路径。'; exit 1
     fi
     panel_installed || exit 1
@@ -1155,6 +1185,7 @@ panel_tunnel() (
         red 'Cloudflare Tunnel 仅支持监听 127.0.0.1 的面板。'; exit 1
     fi
     if [[ $domain != "$HY2_TUNNEL_HOST" ]]; then
+        cluster_guard_origin "$domain" || exit 1
         p=${HY2_LISTEN##*:}
         HY2_TUNNEL_HOST=$domain
         protocol=$HY2_PROTOCOL panel_prepare_listener || exit 1
@@ -1360,7 +1391,7 @@ EOF
 }
 
 cluster_capable(){
-    runuser -u hy2-panel -- "$1" installer | grep -Fx 'cluster_command() (' >/dev/null
+    runuser -u hy2-panel -- "$1" installer | grep -Fx 'cluster_guard_origin(){' >/dev/null
 }
 
 panel_owns_command() (
@@ -1372,7 +1403,7 @@ cluster_check_command(){
     if [[ $# == 1 ]]; then
         # A newer command may already be installed alongside the previous panel.
         panel_owns_command "$1" && return 0
-    elif [[ -f $HY2_CMD && ! -L $HY2_CMD ]] && grep -Fxq 'cluster_command() (' "$HY2_CMD"; then
+    elif [[ -f $HY2_CMD && ! -L $HY2_CMD ]] && grep -Fxq 'cluster_guard_origin(){' "$HY2_CMD"; then
         return 0
     fi
     red "现有 $HY2_CMD 与面板版本不匹配，已保留原文件。请先备份并移走该文件，再用新版 Hy2Installer.sh 重试。"
@@ -1627,13 +1658,17 @@ panel_service(){
             if [[ $action == enable ]]; then green '已开启面板开机自启'; else green '已关闭面板开机自启'; fi
             return 0 ;;
         start) label=启动 ;;
-        restart) label=重启 ;;
-        reset)
-            panel_password || return 1
-            if ! systemctl is-active --quiet hy2-panel; then green '面板密码已重置'; return 0; fi
-            action=restart; label=重启 ;;
+        restart|reset) label=重启 ;;
         *) return 1 ;;
     esac
+    if [[ $action != reset ]] || systemctl is-active --quiet hy2-panel; then
+        cluster_access_permissions || return 1
+    fi
+    if [[ $action == reset ]]; then
+        panel_password || return 1
+        if ! systemctl is-active --quiet hy2-panel; then green '面板密码已重置'; return 0; fi
+        action=restart
+    fi
     if systemctl "$action" hy2-helper hy2-panel && sleep 2 && panel_running && [[ -S /run/hy2-helper/control ]]; then
         green "面板已$label，请使用面板密码登录。"
         panel_info
@@ -1670,9 +1705,9 @@ panel_command(){
 cluster_usage(){
     cat <<'EOF'
 用法：hy2 cluster <命令>
-  init <名称> <IP:端口>           在已安装面板的本机创建集群
+  init <名称> <地址>              在已安装面板的本机创建集群
   invite                         在控制端生成一次性邀请码，请保密
-  join <名称> [IP:端口]           从标准输入读取邀请码，缺少面板时自动安装
+  join <名称> [地址]              从标准输入读取邀请码，缺少面板时自动安装
   recover                        加入结果不明时，用保留的密钥确认成员身份并启动服务
   status                         查看控制端和节点状态
   edit <ID> <名称> [分组]         修改节点名称和分组
@@ -1681,27 +1716,71 @@ cluster_usage(){
   promote                        在本机发起选举（仍需多数票）
   remove <ID>                    从集群移除成员，不删除其本机数据
   leave                          清除本机集群身份，恢复独立面板
-不填地址的节点仅主动连接。候选机之间须能双向访问各自的固定 IP 和 TCP 端口
-（建议内网 9443，勿与 Web 端口共用）。仅两台候选机时，缺少任一台都无法取得多数票。
+join 不填地址时仅主动连接。候选地址支持：
+  https://域名[:端口]  每台使用独立入口，默认 443。现有 Tunnel 或反代须将
+                       /cluster/v1 的 WebSocket 转发到本机面板（新装为 http://127.0.0.1:8443）。
+  IP:端口 / [IPv6]:端口  其他候选机可直连的本机地址（建议内网 9443，勿与 Web 共用）。
+  auto                 优先使用已配置的 Tunnel 域名，未配置时选直连；探测失败不会改用直连。
+使用 Cloudflare Access 时请先安装面板，将本机凭据保存在 /etc/hy2-panel/cluster-access.json（root:hy2-panel，640）。
+仅两台候选机时，缺少任一台都无法取得多数票。
 只有获得多数票的控制端提供 Web；各机的密码、监听配置和 HY2 数据独立保留。
 EOF
 }
 
-# Only the unprivileged CLI receives the ticket, never as an argument or environment value.
-cluster_apply(){
-    runuser -u hy2-panel -- "$PANEL_BIN" cluster "$@" <<< "${cluster_ticket:-}" || return 1
+# The offline probe must use the service's actual listener, not the caller's
+# environment. Read only installer-generated fields; pass the ticket on stdin.
+cluster_apply() (
+    local key value HY2_LISTEN='' HY2_TLS='' HY2_HOST='' HY2_TUNNEL_HOST='' HY2_IP_HOSTS=0 HY2_PROTOCOL=auto
+    while IFS='=' read -r key value || [[ -n $key ]]; do
+        case $key in
+            HY2_LISTEN|HY2_TLS|HY2_HOST|HY2_TUNNEL_HOST|HY2_IP_HOSTS|HY2_PROTOCOL) printf -v "$key" '%s' "$value" ;;
+        esac
+    done < "$PANEL_DIR/panel.env" || exit 1
+    if [[ $1 != leave && ( -z $HY2_LISTEN || ! $HY2_TLS =~ ^[01]$ ) ]]; then
+        red '请检查 panel.env 中的监听和协议设置。'; exit 1
+    fi
+    runuser -u hy2-panel -- env -i PATH=/usr/bin:/bin USER=hy2-panel HY2_CLUSTER_DIR="$PANEL_DATA/cluster" \
+        HY2_LISTEN="$HY2_LISTEN" HY2_TLS="$HY2_TLS" HY2_HOST="$HY2_HOST" HY2_TUNNEL_HOST="$HY2_TUNNEL_HOST" \
+        HY2_IP_HOSTS="$HY2_IP_HOSTS" HY2_PROTOCOL="$HY2_PROTOCOL" \
+        "$PANEL_BIN" cluster "$@" <<< "${cluster_ticket:-}" || exit 1
     if [[ $1 == leave ]]; then ! cluster_enabled; else cluster_identity; fi
+)
+
+cluster_ip(){
+    local host=$1 part='[0-9a-fA-F]{1,4}' left right groups
+    if panel_ipv4 "$host"; then
+        [[ $host != 0.0.0.0 && $host != 255.255.255.255 && ! $host =~ ^(22[4-9]|23[0-9])\. ]]
+        return
+    fi
+    [[ $host == \[*:*\] ]] || return 1
+    host=${host:1:-1}
+    if [[ $host == *.* ]]; then
+        panel_ipv4 "${host##*:}" || return 1
+        host=${host%:*}:0:0
+    fi
+    [[ $host =~ ^($part:){7}$part$ ]] && return 0
+    left=${host%%::*}; right=${host#*::}
+    [[ $host == *::* && $host != :: && $left =~ ^($part(:$part)*)?$ && $right =~ ^($part(:$part)*)?$ ]] || return 1
+    IFS=: read -ra groups <<< "${left:+$left:}$right"
+    (( ${#groups[@]} < 8 ))
 }
 
 cluster_endpoint() (
-    local HY2_LISTEN=127.0.0.1:8443 number=${1##*:}
-    if [[ -f $PANEL_DIR/panel.env ]]; then
-        # shellcheck source=/dev/null
-        . "$PANEL_DIR/panel.env" || exit 1
+    local listener=127.0.0.1:8443 number=${1##*:}
+    if [[ $1 == auto ]]; then exit 0; fi
+    if [[ $1 == https://* ]]; then
+        if [[ $1 =~ ^https://([^:]+)(:([1-9][0-9]{0,4}))?$ ]]; then
+            number=${BASH_REMATCH[3]:-443}
+            if panel_domain "${BASH_REMATCH[1]}" && (( number <= 65535 )); then exit 0; fi
+        fi
+        red '请使用 https://完整域名[:端口]，勿带凭据、路径、查询或片段。'; exit 1
     fi
-    if [[ $1 != *:* || ! $number =~ ^[1-9][0-9]{0,4}$ || $number == "${HY2_LISTEN##*:}" ||
-          $number == 19998 || $number == 19999 ]] || (( number > 65535 )); then
-        red '请指定 IP:端口，避开本机 Web 端口、19998 和 19999。'; exit 1
+    if [[ -f $PANEL_DIR/panel.env ]]; then
+        listener=$(sed -n 's/^HY2_LISTEN=//p' "$PANEL_DIR/panel.env") || exit 1
+    fi
+    if [[ $1 != *:* || ! $number =~ ^[1-9][0-9]{0,4}$ || $number == "${listener##*:}" ||
+          $number == 19998 || $number == 19999 ]] || (( number > 65535 )) || ! cluster_ip "${1%:*}"; then
+        red '请指定 https://域名[:端口]、auto 或 IP:端口（直连避开本机 Web 端口、19998 和 19999）。'; exit 1
     fi
 )
 
@@ -1718,6 +1797,7 @@ cluster_change() (
         if [[ $1 == join && ! -f $PANEL_DIR/panel.env ]]; then panel_install "$@"; exit $?; fi
     fi
     panel_installed || exit 1
+    if [[ $1 != leave ]]; then cluster_access_permissions || exit 1; fi
     if ! cluster_capable "$PANEL_BIN"; then
         stage=$(mktemp "$PANEL_BIN.XXXXXX") || exit 1
         trap 'rm -f -- "$stage"' EXIT
@@ -2469,7 +2549,8 @@ usage(){
   panel install | info | reset | update | standalone | remove
   panel listen    设置面板监听端口、范围和 HTTP/HTTPS 协议
   panel tunnel <完整域名|off>    设置或取消本机面板的 Cloudflare Tunnel 域名
-  cluster init <名称> <IP:端口> | join <名称> [IP:端口] | recover | status | leave
+  cluster init <名称> <地址> | join <名称> [地址] | recover | status | leave
+  地址：https://域名[:端口]、IP:端口 或 auto（优先已配置的 Tunnel）
   cluster help   查看集群管理、邀请、移交和选举命令
 EOF
 }

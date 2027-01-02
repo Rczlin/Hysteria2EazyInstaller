@@ -33,7 +33,7 @@ const batchActions = [
 ] as const
 type BatchResult = { action: string; results: { id: string; name: string; error?: string }[] }
 const twoVoters = '只有两台投票节点时，任一台离线都会使面板失去多数票，无法管理或切换主控。建议部署三台。'
-const relogin = '切换后请访问新主控自己的面板地址，用该机的面板密码重新登录。集群通信地址不是面板地址。'
+const relogin = '切换后请使用新主控已确认的管理网址和该机的面板密码登录。地址不明时，在新主控运行 hy2 panel info 查询。集群通信地址不一定提供管理网页，原域名和 Cloudflare Tunnel 不会自动切换。'
 const clock = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'medium', hourCycle: 'h23' })
 
 function InviteCopy({ value, command }: { value: string; command: boolean }) {
@@ -57,7 +57,8 @@ function InviteCopy({ value, command }: { value: string; command: boolean }) {
   </>
 }
 
-function InviteDialog({ voters, now, close, warning }: { voters: number; now: number; close: () => void; warning: ReactNode }) {
+function InviteDialog({ summary, close, warning }: { summary: ClusterSummary; close: () => void; warning: ReactNode }) {
+  const { voters, now, nodes } = summary
   const [command, setCommand] = useState(false)
   const [candidate, setCandidate] = useState(false)
   const [invitation, setInvitation] = useState<Invitation>()
@@ -78,17 +79,19 @@ function InviteDialog({ voters, now, close, warning }: { voters: number; now: nu
     const fields = command ? new FormData(event.currentTarget) : null
     void run(async () => {
       const name = fields && memberLabels(String(fields.get('name')), '').name
-      const addr = fields && candidate ? candidateAddress(String(fields.get('addr')).trim()) : null
+      const addr = fields && candidate ? candidateAddress(String(fields.get('addr'))) : null
+      if (addr && nodes.some(node => node.addr === addr)) throw new Error('该地址已被集群使用，请填写目标机自己的地址。')
       const { ticket, expires } = await clusterAction({ action: 'invite' })
       if (!ticket || !expires || expires <= now) throw new Error('没有收到有效邀请，请重新生成。')
       setInvitation({ value: name === null ? ticket : joinCommand(name, addr, ticket), expires })
     })
   }
 
-  const webSteps = <p>登录目标服务器的独立面板，打开<strong>集群 → 加入集群</strong>，粘贴邀请码，填写节点名称并选择角色。尚未安装 HY2 也可加入。</p>
+  const webSteps = <p>登录目标服务器的独立面板，打开<strong>集群 → 加入集群</strong>，粘贴邀请码，填写名称并选择角色。候选主控可用自己的 Cloudflare Tunnel 或 HTTPS 反向代理域名，无需额外开放端口。尚未安装 HY2 也可加入。</p>
   return <Dialog title="邀请节点" description="每台服务器使用一个邀请码，10 分钟内有效，仅可使用一次。原有 HY2 配置、设备密码和流量记录保留在本机。"
     onClose={close} busy={pending}>
     {warning}
+    {command && <Callout tone="warning">若主控或候选机的集群入口受 Cloudflare Access 保护，请勿使用一键命令。请先在目标机安装面板，在所有调用方（含普通节点）配置对应的服务令牌，再选择「网页加入」。</Callout>}
     {invitation ? <div className="cluster-form">
       <Callout tone="warning">{command ? '命令中的邀请码' : '邀请码'}将于 {clock.format(invitation.expires * 1000)} 到期。仅交给可信管理员，关闭窗口不会撤销邀请。</Callout>
       {command ? <p>在目标机上以 root 身份打开 Bash，先运行 <code>set +o history</code>，再粘贴命令。完成后清空剪贴板，并用 <code>set -o history</code> 恢复历史记录。</p> : webSteps}
@@ -104,9 +107,10 @@ function InviteDialog({ voters, now, close, warning }: { voters: number; now: nu
           { value: false, label: '普通节点', disabled }, { value: true, label: '候选主控', disabled },
         ]} />
         {candidate ? <>
-          <label>目标机的集群通信地址<Input name="addr" required placeholder="10.0.0.2:9443" autoComplete="off" spellCheck={false} disabled={disabled} /></label>
-          <p>请使用固定内网或 VPN 地址，所有投票节点间必须双向放通此 TCP 端口，并提前配置该机的面板入口和密码。</p>
-        </> : <p>普通节点只需主动连接各主控的集群端口，无需开放入站管理端口，不参与投票。加入后可从此处安装或管理 HY2。</p>}
+          <label>目标机的集群通信地址<Input name="addr" required placeholder="https://hk.example.com 或 10.0.0.2:9443" autoComplete="off" autoCapitalize="none" spellCheck={false} disabled={disabled} /></label>
+          <p><strong>HTTPS 代理：</strong>每台候选机用自己的独立域名，勿填当前主控的地址。先让 Cloudflare Tunnel 或反向代理将 <code>/cluster/v1</code> 的 WebSocket 请求转到该机面板。只填 HTTPS 地址，不带路径或凭据。加入前候选机会自检，邀请主控也会回连验证。</p>
+          <p><strong>IP 直连：</strong>填写固定内网或 VPN 地址，投票节点间须双向放通该 TCP 端口。请另行配置面板入口和密码。</p>
+        </> : <p>普通节点只需能主动连接各投票节点的地址，无需开放入站管理端口，不参与投票。加入后可从此处安装或管理 HY2。</p>}
       </> : webSteps}
       {(!command || candidate) && <Callout tone="warning">候选主控可接管面板。若加入一台候选主控，多数票需 {Math.floor((voters + 1) / 2) + 1} 票。{voters === 1 ? twoVoters : '请先确认所有投票节点可双向互通，以免加入后失去多数票。'}</Callout>}
       <p className="text-fg-muted">邀请码可用于加入候选主控。请只在可信服务器上使用，切勿公开{command ? '命令' : '邀请码'}。</p>
@@ -199,7 +203,9 @@ function MemberRow({ node, leader, stale, checked, toggle, onSelect, manage }: P
             {node.addr && <Badge tone={leader ? 'accent' : 'neutral'}>{leader ? '当前主控' : '候选主控'}</Badge>}
           </div>
           <p className="cluster-sub"><bdi>{node.group || '未分组'}</bdi> · ID {id}</p>
-          {node.addr && <p className="cluster-sub font-mono">{node.addr}</p>}
+          {node.addr && <p className="cluster-sub">{node.addr.startsWith('https://') ? 'HTTPS 代理' : 'IP 直连'}
+            <code className="cluster-address" dir="ltr">{node.addr}</code>
+          </p>}
         </div>
       </div>
     </th>
@@ -273,7 +279,7 @@ function ClusterDashboard({ onSelect, confirm, query }: ClusterProps & { query: 
   const warning = stale && <Callout tone="warning" retry={refresh} pending={pending}>
     {error} 显示上次刷新结果，已暂停操作。若发生主控切换，请运行 <code>hy2 cluster status</code> 确认当前主控。{relogin}
   </Callout>
-  const { nodes, voters, onlineVoters, connected, now } = summary
+  const { nodes, voters, onlineVoters, connected } = summary
   const leader = nodes.find(node => node.id === data.leader)
   const groups = new Set(nodes.map(node => node.group))
   const current = group !== null && groups.has(group) ? group : null
@@ -408,7 +414,7 @@ function ClusterDashboard({ onSelect, confirm, query }: ClusterProps & { query: 
       </table>
       <CardFooter className="text-xs text-fg-muted">批量操作仅限已连接、已安装且服务状态已知的节点。分组筛选不影响集群流量汇总。</CardFooter>
     </Card>
-    {inviting && <InviteDialog now={now} voters={voters} warning={warning} close={() => setInviting(false)} />}
+    {inviting && <InviteDialog summary={summary} warning={warning} close={() => setInviting(false)} />}
     {edit && <EditDialog edit={edit} close={() => setEdit(undefined)} refresh={refresh}
       warning={warning || (!nodes.some(node => node.id === edit.node.id) && <Callout>节点已移出集群，无法保存。</Callout>)} />}
   </>

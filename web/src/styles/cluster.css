@@ -46,6 +46,7 @@
   .cluster-identity { display: flex; align-items: center; gap: 8px; }
   .cluster-identity .cluster-check { margin-left: -6px; }
   .cluster-sub { margin-top: 4px; color: var(--fg-muted); font-size: var(--text-label); font-weight: 400; }
+  .cluster-address { display: block; overflow-wrap: anywhere; user-select: all; }
   .cluster-members .data-table tr[data-selected='true'] { background: var(--accent-soft); }
   .cluster-form { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--gap); }
   .cluster-form label { display: grid; gap: 6px; font-weight: 550; }

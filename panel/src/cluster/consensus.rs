@@ -54,6 +54,7 @@ struct View {
     applied_term: u64,
     leader: Option<u64>,
     local_term: Option<u64>,
+    epoch: u64,
     expires: Instant,
 }
 
@@ -82,7 +83,7 @@ type Command = (Action, Reply);
 impl Consensus {
     pub fn start(identity: &Identity, bootstrap: bool) -> Result<Self> {
         let node = Node::open(dir().join("raft.bin"), identity, bootstrap, Instant::now())?;
-        let (publish, view) = watch::channel(node.view(Instant::now()));
+        let (publish, view) = watch::channel(node.view(Instant::now(), None));
         let (tx, rx) = mpsc::channel(64);
         let runtime = tokio::runtime::Handle::current();
         let identity = Arc::new(identity.clone());
@@ -110,10 +111,11 @@ impl Consensus {
             .filter(|_| !self.tx.is_closed() && Instant::now() < view.expires)
     }
 
-    pub fn leader_term(&self) -> Option<u64> {
+    /// Opaque generation of uninterrupted local service, not a Raft term.
+    pub fn leader_epoch(&self) -> Option<u64> {
         let view = self.view.borrow();
-        view.local_term
-            .filter(|_| !self.tx.is_closed() && Instant::now() < view.expires)
+        (view.local_term.is_some() && !self.tx.is_closed() && Instant::now() < view.expires)
+            .then_some(view.epoch)
     }
 
     async fn submit(&self, action: Action) -> Result<()> {
@@ -186,7 +188,7 @@ impl Consensus {
             .registry
             .members
             .values()
-            .filter_map(|m| m.addr.map(|_| m.id))
+            .filter_map(|m| m.addr.as_ref().map(|_| m.id))
             .collect();
         Ok(Value::String(hex::encode(message.write_to_bytes()?)))
     }
@@ -284,17 +286,26 @@ impl Node {
         None
     }
 
-    fn view(&self, now: Instant) -> View {
+    fn view(&self, now: Instant, previous: Option<&View>) -> View {
         let leader = self.leader(now);
         let raft = &self.raw.raft;
         let meta = self.raw.store().applied.get_metadata();
         let local_term = (leader == Some(raft.id)).then_some(raft.term);
+        // A new ReadIndex may arrive after the published lease expired, even
+        // if no reader or intermediate publication observed the gap.
+        let mut epoch = previous.map_or(0, |view| view.epoch);
+        if local_term.is_some()
+            && previous.is_none_or(|view| view.local_term != local_term || now >= view.expires)
+        {
+            epoch += 1;
+        }
         View {
             registry: self.registry.clone(),
             applied_index: meta.index,
             applied_term: meta.term,
             leader,
             local_term,
+            epoch,
             expires: self.until.unwrap_or(now + TICK * ELECTION as u32),
         }
     }
@@ -387,6 +398,12 @@ impl Node {
                     member.id != 0 && !next.members.contains_key(&member.id),
                     "duplicate member"
                 );
+                if matches!(&member.addr, Some(super::Address::Proxy(_))) {
+                    ensure!(
+                        !next.members.values().any(|m| m.addr == member.addr),
+                        "duplicate voter proxy origin"
+                    );
+                }
                 if member.addr.is_some() {
                     membership = Some((ConfChangeType::AddNode, member.id));
                 }
@@ -695,13 +712,12 @@ impl Node {
         let mut received: Option<Reply> = None;
         loop {
             let messages = self.drive(Instant::now())?;
-            let now = Instant::now();
-            publish.send_replace(self.view(now));
+            publish.send_modify(|view| *view = self.view(Instant::now(), Some(view)));
             if let Some(reply) = received.take() {
                 let _ = reply.send(Ok(()));
             }
             if let Some((goal, reply)) = pending.take() {
-                if let Some(result) = self.outcome(&goal, now) {
+                if let Some(result) = self.outcome(&goal, Instant::now()) {
                     let _ = reply.send(result);
                 } else if !reply.is_closed() {
                     pending = Some((goal, reply));

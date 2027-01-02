@@ -70,6 +70,7 @@ impl<'a> Tally<'a> {
         let count = self.votes.entry((leader, digest)).or_default();
         *count += 1;
         if *count < self.majority
+            || !registry.unique_proxy_origins()
             || !registry
                 .members
                 .iter()
@@ -157,7 +158,11 @@ mod tests {
     #[test]
     fn recovery_requires_the_previous_majority_and_unchanged_pins() {
         let voter = |id: u64| {
-            let addr = ([127, 0, 0, 1], 9400 + id as u16).into();
+            let addr = match id {
+                2 => "https://hk.example.com".parse().unwrap(),
+                4 => "https://tokyo.example.com".parse().unwrap(),
+                _ => ([127, 0, 0, 1], 9400 + id as u16).into(),
+            };
             let mut member = wire::identity(id.to_string(), Some(addr)).unwrap().me;
             member.id = id;
             member
@@ -188,7 +193,7 @@ mod tests {
             (
                 3,
                 Member {
-                    addr: a.addr,
+                    addr: a.addr.clone(),
                     ..c.clone()
                 },
             ),
@@ -206,6 +211,13 @@ mod tests {
                     ..b.clone()
                 },
             ),
+            (
+                2,
+                Member {
+                    addr: Some("https://hk.example.com:8443".parse().unwrap()),
+                    ..b.clone()
+                },
+            ),
             (4, voter(4)),
         ] {
             let mut changed = next.clone();
@@ -219,6 +231,15 @@ mod tests {
                 assert!(tally.record(&b, view(changed)).is_none());
             }
         }
+
+        // Both witnesses agree, but the new leader reuses a witness's origin.
+        let mut duplicate = next.clone();
+        let mut alias = wire::identity("alias".into(), b.addr.clone()).unwrap().me;
+        alias.id = 4;
+        duplicate.members.insert(4, alias);
+        let mut tally = Tally::new(&trusted, &c);
+        assert!(tally.record(&a, view(duplicate.clone())).is_none());
+        assert!(tally.record(&b, view(duplicate)).is_none());
 
         let mut tally = Tally::new(&trusted, &c);
         assert!(tally.record(&a, view(next.clone())).is_none());

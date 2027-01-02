@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn a_dashboard_losing_its_term_reports_unavailability_not_bad_credentials() {
+fn a_dashboard_losing_its_lease_reports_unavailability_not_bad_credentials() {
     assert!(controller_term(7, Some(7)).is_ok());
     for current in [None, Some(8)] {
         let error = controller_term(7, current).unwrap_err();
@@ -9,6 +9,137 @@ fn a_dashboard_losing_its_term_reports_unavailability_not_bad_credentials() {
         assert!(error.1.contains("控制节点") && error.1.contains("登录"));
     }
     assert_eq!(denied().0, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn shared_listener_keeps_rpc_live_but_not_sessions_across_elections() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("admin");
+    let password = "temporary-password";
+    auth::save(&path, password).unwrap();
+    let first = auth::Auth::new(path.clone()).unwrap();
+    let peer: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+    let token = first.login(peer.ip(), password.into()).await.unwrap();
+    let admin = |auth| {
+        Router::new()
+            .route(
+                "/api/{op}",
+                get(
+                    |State(auth): State<Arc<auth::Auth>>,
+                     ConnectInfo(_): ConnectInfo<SocketAddr>,
+                     Path(op): Path<String>,
+                     h: HeaderMap| async move {
+                        if op == "session" && auth.valid(session(&h, false)) {
+                            StatusCode::OK
+                        } else {
+                            StatusCode::UNAUTHORIZED
+                        }
+                    },
+                ),
+            )
+            .with_state(Arc::new(auth))
+    };
+    let (web, rx) = watch::channel(None);
+    let app = proxy_routes(cluster::probe::router(), rx);
+    let request = |uri: &str| {
+        app.clone().oneshot(
+            axum::http::Request::builder()
+                .uri(uri)
+                .extension(ConnectInfo(peer))
+                .header(header::COOKIE, format!("hy2_http_session={token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+    for uri in ["/", "/api/session"] {
+        let response = request(uri).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    }
+    // A plain GET reaches the WebSocket extractor even on a follower.
+    let rpc = request("/cluster/v1").await.unwrap();
+    assert!(rpc.status().is_client_error());
+    assert!(!rpc.headers().contains_key(header::CONTENT_SECURITY_POLICY));
+    set_dashboard(&web, Some(7), |_| Ok(admin(first))).unwrap();
+    set_dashboard(&web, Some(7), |_| Ok(admin(auth::Auth::new(path.clone())?))).unwrap();
+    assert_eq!(
+        request("/api/session").await.unwrap().status(),
+        StatusCode::OK
+    );
+    set_dashboard(&web, Some(8), |_| Ok(admin(auth::Auth::new(path.clone())?))).unwrap();
+    assert_eq!(
+        request("/api/session").await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert!(set_dashboard(&web, Some(9), |_| anyhow::bail!("missing password")).is_err());
+    assert_eq!(
+        request("/api/session").await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(request("/cluster/v1").await.unwrap().status(), rpc.status());
+}
+
+#[tokio::test]
+async fn a_delayed_admin_reply_cannot_cross_a_leadership_gap() {
+    let (web, rx) = watch::channel(None);
+    let app = proxy_routes(Router::new(), rx);
+    let delayed = Router::new().route(
+        "/",
+        get({
+            let web = web.clone();
+            move || async move {
+                set_dashboard(&web, None, |_| unreachable!()).unwrap();
+                set_dashboard(&web, Some(3), |_| Ok(Router::new())).unwrap();
+                "private data"
+            }
+        }),
+    );
+    set_dashboard(&web, Some(3), |_| Ok(delayed)).unwrap();
+    let reply = app
+        .oneshot(axum::http::Request::new(Body::empty()))
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn only_successful_remove_and_transfer_acks_survive_lease_loss() {
+    for (action, success, expected) in [
+        ("remove", true, StatusCode::OK),
+        ("transfer", true, StatusCode::OK),
+        ("remove", false, StatusCode::SERVICE_UNAVAILABLE),
+        ("transfer", false, StatusCode::SERVICE_UNAVAILABLE),
+        ("edit", true, StatusCode::SERVICE_UNAVAILABLE),
+        ("invite", true, StatusCode::SERVICE_UNAVAILABLE),
+    ] {
+        let (web, rx) = watch::channel(None);
+        let app = proxy_routes(Router::new(), rx);
+        let dashboard = Router::new().route(
+            "/api/cluster",
+            axum::routing::post({
+                let web = web.clone();
+                move || async move {
+                    cluster_write(json!({"action":action}), |_| async move {
+                        web.send_replace(None);
+                        if !success {
+                            return Err(invalid("操作失败"));
+                        }
+                        if action == "invite" {
+                            return Ok(json!({"ticket":"private"}));
+                        }
+                        Ok(json!({}))
+                    })
+                    .await
+                }
+            }),
+        );
+        set_dashboard(&web, Some(7), |_| Ok(dashboard)).unwrap();
+        let request = axum::http::Request::post("/api/cluster")
+            .body(Body::empty())
+            .unwrap();
+        let reply = app.oneshot(request).await.unwrap();
+        assert_eq!(reply.status(), expected, "{action} success={success}");
+    }
 }
 
 #[test]
@@ -56,7 +187,7 @@ async fn disconnect_cannot_cancel_enrollment_or_allow_a_competing_update() {
     ready.await.unwrap();
     request.abort();
     assert!(request.await.unwrap_err().is_cancelled());
-    for change in [PanelChange::Setup, PanelChange::Upgrade] {
+    for change in [PanelChange::Probe, PanelChange::Setup, PanelChange::Upgrade] {
         let error = control
             .change(change, async { Ok(json!({})) })
             .await
@@ -87,6 +218,10 @@ async fn failed_setup_allows_retry_and_the_success_reply_survives_keep_alive() {
         .await
         .unwrap_err();
     assert_eq!(failure.0, StatusCode::BAD_REQUEST);
+    control
+        .change(PanelChange::Probe, async { Ok(json!({"ok":true})) })
+        .await
+        .unwrap();
     assert!(control.active().is_ok());
 
     let handle = control.handle.clone();
@@ -164,6 +299,7 @@ async fn agents_reject_admin_operations_and_wrong_method_payloads() {
         ("cluster", json!({"action":"promote"})),
         ("cluster-setup", Value::Null),
         ("cluster-setup", json!({"action":"recover"})),
+        ("cluster-probe", json!({"addr":"https://example.org"})),
         ("session", Value::Null),
         ("login-audit", Value::Null),
         ("updates", Value::Null),

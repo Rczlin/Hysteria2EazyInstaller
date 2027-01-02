@@ -1,4 +1,4 @@
-use super::{Identity, Member, Registry, random_id, token, valid_member};
+use super::{Address, Identity, Member, Registry, random_id, token, valid_member};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use axum::{
     Router,
@@ -27,12 +27,15 @@ use serde_json::Value;
 use std::{
     collections::{HashMap, VecDeque},
     future::Future,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::Ipv4Addr,
     pin::Pin,
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{net::TcpListener, sync::Semaphore, time::timeout};
+
+mod proxy;
+pub(crate) use proxy::router;
 
 #[cfg(test)]
 mod tests;
@@ -48,9 +51,12 @@ pub type Handler = Arc<
 >;
 type Lookup = Arc<dyn Fn(u64) -> Option<Member> + Send + Sync>;
 
-pub fn identity(name: String, addr: Option<SocketAddr>) -> Result<Identity> {
-    let ip = addr.map_or(IpAddr::V4(Ipv4Addr::LOCALHOST), |addr| addr.ip());
-    let tls = rcgen::generate_simple_self_signed(vec![ip.to_string()])?;
+pub fn identity(name: String, addr: Option<Address>) -> Result<Identity> {
+    let san = match &addr {
+        Some(addr) => addr.server_name()?.to_str().into_owned(),
+        None => Ipv4Addr::LOCALHOST.to_string(),
+    };
+    let tls = rcgen::generate_simple_self_signed(vec![san])?;
     let signing_key = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
         .map_err(|_| anyhow!("无法生成集群签名密钥"))?;
     let key = signing_pair(signing_key.as_ref())?;
@@ -130,13 +136,7 @@ impl ServerCertVerifier for Pinned {
     }
 }
 
-fn client(cert: &str) -> Result<Client> {
-    // Reuse connections for heartbeats. A replacement pin gets a separate pool.
-    static POOLS: Mutex<VecDeque<(String, Client)>> = Mutex::new(VecDeque::new());
-    let mut pools = POOLS.lock().unwrap();
-    if let Some((_, client)) = pools.iter().find(|(pin, _)| pin == cert) {
-        return Ok(client.clone());
-    }
+fn pinned_tls(cert: &str) -> Result<ClientConfig> {
     let leaf = CertificateDer::from(hex::decode(cert)?);
     let mut roots = RootCertStore::empty();
     roots.add(CertificateDer::from(leaf.as_ref()))?;
@@ -146,13 +146,22 @@ fn client(cert: &str) -> Result<Client> {
         webpki: WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
             .build()?,
     };
-    let tls = ClientConfig::builder_with_provider(provider)
+    Ok(ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(verifier))
-        .with_no_client_auth();
+        .with_no_client_auth())
+}
+
+fn client(cert: &str) -> Result<Client> {
+    // Reuse connections for heartbeats. A replacement pin gets a separate pool.
+    static POOLS: Mutex<VecDeque<(String, Client)>> = Mutex::new(VecDeque::new());
+    let mut pools = POOLS.lock().unwrap();
+    if let Some((_, client)) = pools.iter().find(|(pin, _)| pin == cert) {
+        return Ok(client.clone());
+    }
     let client = Client::builder()
-        .use_preconfigured_tls(tls)
+        .use_preconfigured_tls(pinned_tls(cert)?)
         .https_only(true)
         .http1_only()
         .no_proxy()
@@ -185,6 +194,25 @@ struct Message {
     data: Value,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Peer {
+    Join,
+    Agent(u64),
+    Voter(u64),
+}
+
+impl Peer {
+    fn for_request(member: &Member, op: &str) -> Self {
+        if op == "join" {
+            Self::Join
+        } else if member.addr.is_some() {
+            Self::Voter(member.id)
+        } else {
+            Self::Agent(member.id)
+        }
+    }
+}
+
 impl Message {
     fn new(me: &Identity, target: &Member, op: &str, data: Value) -> Result<Self> {
         ensure!(
@@ -212,8 +240,19 @@ impl Message {
 }
 
 pub async fn call(me: &Identity, target: &Member, op: &str, data: Value) -> Result<Value> {
-    let addr = target.addr.context("目标节点不是候选节点")?;
+    let addr = target.addr.as_ref().context("目标节点不是候选节点")?;
     let (body, signature) = Message::new(me, target, op, data)?.sign(me)?;
+    if let Address::Proxy(origin) = addr {
+        return proxy::call(
+            addr,
+            &target.cert,
+            Peer::for_request(&me.me, op),
+            &body,
+            &signature,
+            super::tunnel::connect(origin),
+        )
+        .await;
+    }
     let response = client(&target.cert)?
         .post(format!("https://{addr}{PATH}"))
         .header(header::CONTENT_TYPE, "application/json")
@@ -310,7 +349,7 @@ impl Auth {
         }
     }
 
-    fn verify(&self, body: &[u8], signature: &str, now: u64) -> Result<Message> {
+    fn verify(&self, body: &[u8], signature: &str, now: u64) -> Result<(Message, Peer)> {
         let mut sig = [0; 64];
         hex::decode_to_slice(signature, &mut sig)?;
         let message: Message = serde_json::from_slice(body)?;
@@ -337,7 +376,7 @@ impl Auth {
         };
         ensure!(member.id == message.from, "集群节点身份不匹配");
         let mut key = [0; 32];
-        hex::decode_to_slice(member.key, &mut key)?;
+        hex::decode_to_slice(&member.key, &mut key)?;
         UnparsedPublicKey::new(&ED25519, key)
             .verify(body, &sig)
             .map_err(|_| anyhow!("集群签名无效"))?;
@@ -345,7 +384,8 @@ impl Auth {
             replay.lock().unwrap().accept(&message, now, limit),
             "拒绝重复集群请求"
         );
-        Ok(message)
+        let peer = Peer::for_request(&member, &message.op);
+        Ok((message, peer))
     }
 }
 
@@ -353,6 +393,27 @@ struct Endpoint {
     auth: Auth,
     handler: Handler,
     slots: Semaphore,
+}
+
+impl Endpoint {
+    fn new(me: &Identity, lookup: Lookup, handler: Handler) -> Self {
+        Self {
+            auth: Auth::new(me, lookup),
+            handler,
+            slots: Semaphore::new(16),
+        }
+    }
+
+    async fn reply(&self, message: Message) -> Result<Vec<u8>, StatusCode> {
+        let reply = (self.handler)(message.from, message.op, message.data)
+            .await
+            .map_err(|_| StatusCode::BAD_REQUEST)?;
+        let bytes = serde_json::to_vec(&reply).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if bytes.len() > LIMIT {
+            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        }
+        Ok(bytes)
+    }
 }
 
 async fn receive(
@@ -365,7 +426,7 @@ async fn receive(
         .get(SIGNATURE)
         .and_then(|value| value.to_str().ok())
         .ok_or(StatusCode::UNAUTHORIZED)?;
-    let message = {
+    let (message, _) = {
         let _permit = endpoint
             .slots
             .try_acquire()
@@ -378,18 +439,17 @@ async fn receive(
             .and_then(|time| endpoint.auth.verify(&bytes, signature, time))
             .map_err(|_| StatusCode::UNAUTHORIZED)?
     };
-    let reply = (endpoint.handler)(message.from, message.op, message.data)
-        .await
-        .map_err(|_| StatusCode::BAD_REQUEST)?;
-    let bytes = serde_json::to_vec(&reply).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    if bytes.len() > LIMIT {
-        return Err(StatusCode::PAYLOAD_TOO_LARGE);
-    }
+    let bytes = endpoint.reply(message).await?;
     Ok(([(header::CONTENT_TYPE, "application/json")], bytes).into_response())
 }
 
 pub async fn serve(me: &Identity, lookup: Lookup, handler: Handler) -> Result<()> {
-    let addr = me.me.addr.context("非候选节点无法监听集群请求")?;
+    let addr = me
+        .me
+        .addr
+        .as_ref()
+        .and_then(Address::direct)
+        .context("仅直连候选节点可监听集群端口")?;
     start(TcpListener::bind(addr).await?, me, lookup, handler).await
 }
 
@@ -403,11 +463,7 @@ async fn start(
         RustlsConfig::from_der(vec![hex::decode(&me.me.cert)?], hex::decode(&me.tls_key)?).await?;
     let app = Router::new()
         .route(PATH, post(receive))
-        .with_state(Arc::new(Endpoint {
-            auth: Auth::new(me, lookup),
-            handler,
-            slots: Semaphore::new(16),
-        }));
+        .with_state(Arc::new(Endpoint::new(me, lookup, handler)));
     let server = axum_server::from_tcp_rustls(listener.into_std()?, tls);
     tokio::spawn(async move {
         if server.serve(app.into_make_service()).await.is_err() {

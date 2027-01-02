@@ -75,8 +75,19 @@ export function memberLabels(name: string, group: string) {
 }
 
 export function candidateAddress(value: string) {
+  const error = '请输入独立的 HTTPS 域名（如 https://hk.example.com）或直连地址（如 10.0.0.2:9443、[fd00::2]:9443）。'
+  // Validate the raw authority: URL would silently normalize whitespace, escapes and dot paths.
+  const proxy = /^https:\/\/([a-z0-9.-]{1,253})(?::(\d{1,5}))?\/?$/i.exec(value)
+  if (proxy) {
+    const host = proxy[1].toLowerCase()
+    const port = Number(proxy[2] ?? 443)
+    const labels = host.split('.')
+    const tld = labels[labels.length - 1]
+    if (port < 1 || port > 65535 || labels.length < 2 || !/[a-z]/.test(tld) || /^0x[0-9a-f]*$/.test(tld)
+      || labels.some(label => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))) throw new Error(error)
+    return `https://${host}${port === 443 ? '' : `:${port}`}`
+  }
   const parts = /^(\d{1,3}(?:\.\d{1,3}){3}|\[[\da-fA-F:.]+\]):([1-9]\d{0,4})$/.exec(value)
-  const error = '请输入可互通的 IP 和 TCP 端口，例如 10.0.0.2:9443 或 [fd00::2]:9443。'
   if (!parts || Number(parts[2]) > 65535) throw new Error(error)
   const host = parts[1]
   if (host.startsWith('[')) {

@@ -30,7 +30,8 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
+use tower::ServiceExt;
 
 static WEB: Dir = include_dir!("$CARGO_MANIFEST_DIR/../web/dist");
 const VERSION: &str = match option_env!("HY2_BUILD") {
@@ -50,7 +51,7 @@ struct Panel {
     cluster: Option<cluster::Cluster>,
     term: u64,
     control: DashboardControl,
-    access: access::Access,
+    access: Arc<access::Access>,
     pin: String,
 }
 
@@ -188,17 +189,21 @@ pub(crate) async fn node_request(
     }
 }
 
+fn unavailable() -> ApiError {
+    ApiError(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "当前面板已失去控制权，请找到当前控制节点并重新登录。",
+    )
+}
+
 fn controller_term(term: u64, current: Option<u64>) -> Result<(), ApiError> {
-    if current != Some(term) {
-        return Err(ApiError(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "当前面板已失去控制权，请找到当前控制节点并重新登录。",
-        ));
-    }
-    Ok(())
+    (current == Some(term))
+        .then_some(())
+        .ok_or_else(unavailable)
 }
 
 enum PanelChange {
+    Probe,
     Setup,
     Upgrade,
 }
@@ -258,6 +263,7 @@ impl DashboardControl {
         tokio::spawn(async move {
             let reply = operation.await?;
             match change {
+                PanelChange::Probe => drop(permit),
                 PanelChange::Setup => {
                     permit.semaphore().close();
                     handle.graceful_shutdown(Some(DRAIN_TIMEOUT));
@@ -330,9 +336,13 @@ async fn write_api(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path(op): Path<String>,
     h: HeaderMap,
+    lease: Option<axum::Extension<DashboardLease>>,
     payload: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Response, ApiError> {
-    // JSON extraction can outlive the term that accepted this connection.
+    // JSON extraction can outlive the lease that admitted this request.
+    if let Some(axum::Extension(lease)) = lease {
+        lease.check()?;
+    }
     p.active()?;
     let Some(request) = p.access.request(&h, peer.ip()) else {
         if op == "login" {
@@ -375,16 +385,22 @@ async fn write_api(
     }
     unscoped(&h)?;
     match op.as_str() {
-        "cluster-setup" => {
+        "cluster-probe" | "cluster-setup" => {
             p.control.allow_setup(p.cluster.is_some(), &request)?;
-            let reply = p
-                .control
-                .change(PanelChange::Setup, cluster::cli::web_setup(data))
-                .await?;
+            let reply = if op == "cluster-probe" {
+                p.control
+                    .change(PanelChange::Probe, cluster::cli::web_probe(data))
+                    .await?
+            } else {
+                p.control
+                    .change(PanelChange::Setup, cluster::cli::web_setup(data))
+                    .await?
+            };
             Ok(Json(reply).into_response())
         }
         "cluster" if data["action"] != "promote" => {
-            Ok(Json(p.cluster()?.manage(data).await?).into_response())
+            let cluster = p.cluster()?;
+            cluster_write(data, |data| cluster.manage(data)).await
         }
         "logout" => {
             p.auth.logout(token);
@@ -420,6 +436,26 @@ async fn asset(uri: Uri) -> Response {
     ([(header::CONTENT_TYPE, mime.as_ref())], file.contents()).into_response()
 }
 
+// Transfer ends the lease; committing a voter removal invalidates it too.
+// Only their successful, data-free ACKs may cross both response fences.
+#[derive(Clone)]
+struct LeaseChangeAck;
+
+async fn cluster_write<F>(
+    data: Value,
+    manage: impl FnOnce(Value) -> F,
+) -> Result<Response, ApiError>
+where
+    F: Future<Output = Result<Value, ApiError>>,
+{
+    let lease_change = matches!(data["action"].as_str(), Some("transfer" | "remove"));
+    let reply = manage(data).await?;
+    if lease_change && reply.as_object().is_some_and(|fields| fields.is_empty()) {
+        return Ok((axum::Extension(LeaseChangeAck), Json(reply)).into_response());
+    }
+    Ok(Json(reply).into_response())
+}
+
 async fn headers(
     State(panel): State<Arc<Panel>>,
     mut req: axum::http::Request<Body>,
@@ -435,6 +471,11 @@ async fn headers(
         Ok(()) => next.run(req).await,
         Err(error) => error.into_response(),
     };
+    if panel.cluster.is_some() && res.extensions().get::<LeaseChangeAck>().is_none() {
+        if let Err(error) = panel.active() {
+            res = error.into_response();
+        }
+    }
     let h = res.headers_mut();
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     h.insert(
@@ -449,75 +490,159 @@ async fn headers(
     res
 }
 
+async fn listen(
+    address: SocketAddr,
+    tls: bool,
+    app: Router,
+    handle: axum_server::Handle,
+) -> Result<()> {
+    let service = app.into_make_service_with_connect_info::<SocketAddr>();
+    if tls {
+        let config = axum_server::tls_rustls::RustlsConfig::from_pem_file(CERT, KEY).await?;
+        axum_server::bind_rustls(address, config)
+            .handle(handle)
+            .serve(service)
+            .await?;
+    } else {
+        axum_server::bind(address)
+            .handle(handle)
+            .serve(service)
+            .await?;
+    }
+    Ok(())
+}
+
+type ActiveDashboard = Option<(u64, Router)>;
+
+// A lease may lapse and be restored without a Raft term change. Keep the
+// watch version at request admission through body extraction and dispatch.
+#[derive(Clone)]
+struct DashboardLease(watch::Receiver<ActiveDashboard>);
+
+impl DashboardLease {
+    fn check(&self) -> Result<(), ApiError> {
+        match self.0.has_changed() {
+            Ok(false) => Ok(()),
+            _ => Err(unavailable()),
+        }
+    }
+}
+
+fn set_dashboard(
+    web: &watch::Sender<ActiveDashboard>,
+    term: Option<u64>,
+    build: impl FnOnce(u64) -> Result<Router>,
+) -> Result<()> {
+    if web.borrow().as_ref().map(|(active, _)| *active) == term {
+        return Ok(());
+    }
+    // Drop the previous session store even if the new password file is invalid.
+    web.send_replace(None);
+    if let Some(term) = term {
+        web.send_replace(Some((term, build(term)?)));
+    }
+    Ok(())
+}
+
+fn proxy_routes(rpc: Router, mut web: watch::Receiver<ActiveDashboard>) -> Router {
+    // Dispatch each request (including keep-alive and HTTP/2) to one lease epoch.
+    // The inner router checks the live lease both before and after extraction.
+    rpc.fallback(move |mut req: axum::http::Request<Body>| async move {
+        let current = web.borrow_and_update().as_ref().map(|(_, app)| app.clone());
+        if let Some(app) = current {
+            let lease = DashboardLease(web);
+            if req.method() == axum::http::Method::POST {
+                req.extensions_mut().insert(lease.clone());
+            }
+            let reply = app.oneshot(req).await.unwrap();
+            if lease.check().is_ok() || reply.extensions().get::<LeaseChangeAck>().is_some() {
+                return reply;
+            }
+        }
+        ([(header::CACHE_CONTROL, "no-store")], unavailable()).into_response()
+    })
+}
+
 async fn dashboard(
-    traffic: traffic::Traffic,
-    audit: Arc<audit::Audit>,
-    cluster: Option<cluster::Cluster>,
-    term: u64,
+    traffic: &traffic::Traffic,
+    audit: &mut Option<Arc<audit::Audit>>,
+    cluster: Option<&cluster::Cluster>,
 ) -> Result<()> {
     let address: SocketAddr = env::var("HY2_LISTEN")?.parse()?;
-    let access = access::Access::from_env(address.ip())?;
-    let tls = access.tls;
-    let pin = if tls {
-        let mut reader = BufReader::new(fs::File::open(CERT)?);
-        let der = rustls_pemfile::certs(&mut reader)
-            .next()
-            .context("面板证书为空")??;
-        format!("{:X}", Sha256::digest(der.as_ref()))
+    let access = Arc::new(access::Access::from_env(address.ip())?);
+    let pin = if access.tls {
+        certificate_pin()?
     } else {
         String::new()
     };
-    let panel = Arc::new(Panel {
-        audit,
-        auth: auth::Auth::new(auth::PASSWORD.into())?,
-        traffic,
-        cluster,
-        term,
-        control: DashboardControl::new(address),
-        access,
-        pin,
-    });
-    let app = Router::new()
-        .route("/api/{op}", get(read_api).post(write_api))
-        .fallback(get(asset))
-        .layer(DefaultBodyLimit::max(8192))
-        .layer(middleware::from_fn_with_state(panel.clone(), headers))
-        .with_state(panel.clone())
-        .into_make_service_with_connect_info::<SocketAddr>();
-    let handle = &panel.control.handle;
-    let server = async {
-        if tls {
-            let config = axum_server::tls_rustls::RustlsConfig::from_pem_file(CERT, KEY).await?;
-            if panel.active().is_ok() {
-                axum_server::bind_rustls(address, config)
-                    .handle(handle.clone())
-                    .serve(app)
-                    .await?;
-            }
-        } else if panel.active().is_ok() {
-            axum_server::bind(address)
-                .handle(handle.clone())
-                .serve(app)
-                .await?;
-        }
-        Ok(())
+    let control = DashboardControl::new(address);
+    let handle = control.handle.clone();
+    let mut build = |term| -> Result<Router> {
+        let auth = auth::Auth::new(auth::PASSWORD.into())?;
+        let panel = Arc::new(Panel {
+            audit: audit.get_or_insert_with(audit::Audit::start).clone(),
+            auth,
+            traffic: traffic.clone(),
+            cluster: cluster.cloned(),
+            term,
+            control: control.clone(),
+            access: access.clone(),
+            pin: pin.clone(),
+        });
+        Ok(Router::new()
+            .route("/api/{op}", get(read_api).post(write_api))
+            .fallback(get(asset))
+            .layer(DefaultBodyLimit::max(8192))
+            .layer(middleware::from_fn_with_state(panel.clone(), headers))
+            .with_state(panel))
     };
-    if panel.cluster.is_none() {
-        return server.await;
+    let Some(cluster) = cluster else {
+        let app = build(0)?.merge(cluster::probe::router());
+        return listen(address, access.tls, app, handle).await;
+    };
+    if let Some(rpc) = cluster.proxy_router() {
+        let (web, rx) = watch::channel(None);
+        let server = listen(address, access.tls, proxy_routes(rpc, rx), handle);
+        tokio::pin!(server);
+        loop {
+            let delay = match set_dashboard(&web, cluster.leader_term(), &mut build) {
+                Ok(()) => ROLE_INTERVAL,
+                Err(error) => {
+                    eprintln!("面板初始化失败，稍后重试：{error:#}");
+                    Duration::from_secs(5)
+                }
+            };
+            tokio::select! {
+                result = &mut server => return result,
+                () = tokio::time::sleep(delay) => (),
+            }
+        }
     }
+    let Some(term) = cluster.leader_term() else {
+        return Ok(());
+    };
+    let server = listen(address, access.tls, build(term)?, handle.clone());
     tokio::pin!(server);
     tokio::select! {
         result = &mut server => result,
         () = async {
-            while panel.active().is_ok() {
+            while cluster.leader_term() == Some(term) {
                 tokio::time::sleep(ROLE_INTERVAL).await;
             }
         } => {
-            // Stop accepting now; let a successful transfer finish its reply.
+            // Stop accepting now; let transfer and removal ACKs drain.
             handle.graceful_shutdown(Some(DRAIN_TIMEOUT));
             server.await
         }
     }
+}
+
+fn certificate_pin() -> Result<String> {
+    let mut reader = BufReader::new(fs::File::open(CERT)?);
+    let der = rustls_pemfile::certs(&mut reader)
+        .next()
+        .context("面板证书为空")??;
+    Ok(format!("{:X}", Sha256::digest(der.as_ref())))
 }
 
 async fn serve() -> Result<()> {
@@ -526,8 +651,7 @@ async fn serve() -> Result<()> {
     let cluster = match cluster::start(traffic.clone()).await? {
         Some(cluster) => cluster,
         None => {
-            let worker = audit.get_or_insert_with(audit::Audit::start);
-            dashboard(traffic.clone(), worker.clone(), None, 0).await?;
+            dashboard(&traffic, &mut audit, None).await?;
             // The standalone listener has drained. Reload only the committed
             // identity; a leader gets a fresh Auth and no standalone sessions.
             cluster::start(traffic.clone())
@@ -535,14 +659,12 @@ async fn serve() -> Result<()> {
                 .context("未找到已保存的集群身份")?
         }
     };
-    // Keep the sampler, Raft and outbound agent alive across terms. Only a
-    // leader needs a Web configuration, password, or login audit worker.
+    // Only proxy voters need the HTTP listener while following. Direct voters
+    // and outbound agents continue to run without a local Web configuration.
+    let shared = cluster.proxy_router().is_some();
     loop {
-        if let Some(term) = cluster.leader_term() {
-            let audit = audit.get_or_insert_with(audit::Audit::start);
-            if let Err(error) =
-                dashboard(traffic.clone(), audit.clone(), Some(cluster.clone()), term).await
-            {
+        if shared || cluster.leader() {
+            if let Err(error) = dashboard(&traffic, &mut audit, Some(&cluster)).await {
                 eprintln!("面板监听失败，稍后重试：{error:#}");
                 tokio::time::sleep(Duration::from_secs(5)).await;
             }

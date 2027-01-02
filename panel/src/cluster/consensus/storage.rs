@@ -198,8 +198,9 @@ pub(super) fn check_config(registry: &Registry, conf: &ConfState) -> Result<()> 
             && voters.iter().copied().eq(registry
                 .members
                 .iter()
-                .filter_map(|(&id, m)| m.addr.map(|_| id)))
+                .filter_map(|(&id, m)| m.addr.as_ref().map(|_| id)))
             && registry.members.iter().all(|(&id, m)| m.id == id)
+            && registry.unique_proxy_origins()
             && voter(registry, registry.preferred),
         "registry and Raft configuration disagree"
     );
@@ -243,5 +244,45 @@ impl Storage for Store {
             ));
         }
         Ok(self.applied.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cluster::wire;
+
+    #[test]
+    fn snapshot_rejects_two_remote_voters_sharing_a_proxy_origin() {
+        let voter = |id, addr: &str| {
+            let mut m = wire::identity("voter".into(), Some(addr.parse().unwrap()))
+                .unwrap()
+                .me;
+            m.id = id;
+            m
+        };
+        let mut registry = Registry {
+            preferred: 1,
+            members: [
+                (1, voter(1, "127.0.0.1:9443")),
+                (2, voter(2, "https://hk.example.com")),
+                (3, voter(3, "https://hk.example.com:8443")),
+            ]
+            .into(),
+            auto: true,
+        };
+        let mut snapshot = Snapshot::default();
+        let meta = snapshot.mut_metadata();
+        meta.index = 3;
+        meta.term = 1;
+        meta.mut_conf_state().voters = vec![1, 2, 3];
+        snapshot.data = serde_json::to_vec(&registry).unwrap().into();
+        assert_eq!(registry_from_snapshot(&snapshot).unwrap(), registry);
+
+        registry
+            .members
+            .insert(3, voter(3, "https://HK.example.com:443"));
+        snapshot.data = serde_json::to_vec(&registry).unwrap().into();
+        assert!(registry_from_snapshot(&snapshot).is_err());
     }
 }

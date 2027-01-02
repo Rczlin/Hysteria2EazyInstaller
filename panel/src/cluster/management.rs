@@ -13,19 +13,33 @@ use std::{
 };
 
 const LIFETIME: Duration = Duration::from_secs(600);
+const PROOF_LIFETIME: Duration = Duration::from_secs(30);
+
+struct Invitation {
+    expires: Instant,
+    verified: Option<(Member, Instant)>,
+}
 
 #[derive(Default)]
-struct Invitations(BTreeMap<[u8; 32], Instant>);
+struct Invitations(BTreeMap<[u8; 32], Invitation>);
+
+#[derive(Debug, PartialEq)]
+struct ProxyCheck {
+    ticket: [u8; 32],
+    member: Member,
+    proof: String,
+}
 
 #[derive(Debug, PartialEq)]
 enum Admission {
     Reply(Value),
+    Verify(ProxyCheck),
     Propose(Member),
 }
 
 impl Invitations {
     fn issue(&mut self, now: Instant) -> Result<String, ApiError> {
-        self.0.retain(|_, expires| *expires > now);
+        self.0.retain(|_, invite| invite.expires > now);
         if self.0.len() >= 128 {
             return Err(ApiError(
                 StatusCode::TOO_MANY_REQUESTS,
@@ -33,9 +47,21 @@ impl Invitations {
             ));
         }
         let secret = token();
-        self.0
-            .insert(Sha256::digest(&secret).into(), now + LIFETIME);
+        self.0.insert(
+            Sha256::digest(&secret).into(),
+            Invitation {
+                expires: now + LIFETIME,
+                verified: None,
+            },
+        );
         Ok(secret)
+    }
+
+    fn ticket(&mut self, digest: &[u8; 32], now: Instant) -> Result<&mut Invitation> {
+        self.0
+            .get_mut(digest)
+            .filter(|invite| invite.expires > now)
+            .ok_or_else(|| anyhow::anyhow!("invalid or expired invitation"))
     }
 
     fn accept(
@@ -58,6 +84,7 @@ impl Invitations {
             Some(Value::Bool(true)) if data.get("check").is_none() => true,
             Some(_) => anyhow::bail!("invalid join confirmation"),
         };
+        let proof = data.as_object_mut().and_then(|o| o.remove("proof"));
         let Join {
             token,
             member,
@@ -66,14 +93,43 @@ impl Invitations {
         if check || confirm {
             ensure!(member.addr.is_some(), "not a candidate");
         }
+        let proxy = matches!(member.addr, Some(super::Address::Proxy(_)));
+        let proof = match (proxy && check, proof) {
+            (true, Some(Value::String(digest)))
+                if digest.len() == 64 && super::canonical_hex(&digest) =>
+            {
+                Some(digest)
+            }
+            (false, None) => None,
+            _ => anyhow::bail!("invalid proxy proof"),
+        };
         // Only a definitive validation failure before submission lets a web
         // candidate discard its pending identity. Proposal errors are ambiguous.
-        let digest = match self.validate(from, &token, &member, registry, now) {
+        let (digest, invite) = match self.validate(from, &token, &member, registry, now) {
             Err(_) if confirm => return Ok(Admission::Reply(json!({"rejected":true}))),
             result => result?,
         };
+        if let Some(proof) = proof {
+            // A failed or cancelled retry must not leave an earlier check usable.
+            invite.verified = None;
+            return Ok(Admission::Verify(ProxyCheck {
+                ticket: digest,
+                member,
+                proof,
+            }));
+        }
         if check {
             return Ok(Admission::Reply(json!({"checked":true})));
+        }
+        if proxy {
+            ensure!(confirm, "proxy candidate must confirm");
+            if !invite
+                .verified
+                .as_ref()
+                .is_some_and(|(checked, until)| checked == &member && *until > now)
+            {
+                return Ok(Admission::Reply(json!({"rejected":true})));
+            }
         }
         // Burn the ticket before proposing: a timed-out change may still commit.
         self.0.remove(&digest);
@@ -81,19 +137,16 @@ impl Invitations {
     }
 
     fn validate(
-        &self,
+        &mut self,
         from: u64,
         token: &str,
         member: &Member,
         registry: &Registry,
         now: Instant,
-    ) -> Result<[u8; 32]> {
+    ) -> Result<([u8; 32], &mut Invitation)> {
         ensure!(token.len() == 64, "invalid invitation");
         let digest: [u8; 32] = Sha256::digest(token).into();
-        ensure!(
-            self.0.get(&digest).is_some_and(|t| *t > now),
-            "invalid or expired invitation"
-        );
+        let invite = self.ticket(&digest, now)?;
         ensure!(from == member.id && valid_member(member), "invalid member");
         ensure!(
             !registry.members.values().any(|m| {
@@ -104,14 +157,23 @@ impl Invitations {
             }),
             "member already registered"
         );
-        Ok(digest)
+        Ok((digest, invite))
     }
 }
 
 #[derive(Default)]
 pub(super) struct Leadership {
-    term: Option<u64>,
+    epoch: Option<u64>,
     invitations: Invitations,
+}
+
+impl Leadership {
+    fn verified(&mut self, epoch: u64, check: ProxyCheck, now: Instant) -> Result<Value> {
+        ensure!(self.epoch == Some(epoch), "controller lease changed");
+        let invite = self.invitations.ticket(&check.ticket, now)?;
+        invite.verified = Some((check.member, now + PROOF_LIFETIME));
+        Ok(json!({"checked":true}))
+    }
 }
 
 #[derive(Deserialize)]
@@ -160,17 +222,18 @@ fn change_failed(_: anyhow::Error) -> ApiError {
 impl Cluster {
     fn leadership(&self) -> MutexGuard<'_, Leadership> {
         let mut active = self.leadership.lock().unwrap();
-        let term = self.consensus.as_ref().and_then(|c| c.leader_term());
-        if active.term != term {
+        let epoch = self.consensus.as_ref().and_then(|c| c.leader_epoch());
+        if active.epoch != epoch {
             self.broker.clear();
             active.invitations.0.clear();
-            active.term = term;
+            active.epoch = epoch;
         }
         active
     }
 
+    /// Opaque generation of the current uninterrupted local controller lease.
     pub fn leader_term(&self) -> Option<u64> {
-        self.leadership().term
+        self.leadership().epoch
     }
 
     pub fn leader(&self) -> bool {
@@ -183,16 +246,37 @@ impl Cluster {
             .consensus
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("not a voter"))?;
-        let admission = {
+        let (epoch, admission) = {
             let mut active = self.leadership();
-            ensure!(active.term.is_some(), "not the controller");
-            active
-                .invitations
-                .accept(from, data, &consensus.registry(), Instant::now())?
+            let epoch = active
+                .epoch
+                .ok_or_else(|| anyhow::anyhow!("not the controller"))?;
+            let admission =
+                active
+                    .invitations
+                    .accept(from, data, &consensus.registry(), Instant::now())?;
+            (epoch, admission)
         };
         match admission {
             Admission::Reply(reply) => return Ok(reply),
-            Admission::Propose(member) => consensus.change(Change::Add(member)).await?,
+            Admission::Verify(check) => {
+                let Some(super::Address::Proxy(origin)) = &check.member.addr else {
+                    unreachable!();
+                };
+                ensure!(
+                    self.leader_term() == Some(epoch),
+                    "controller lease changed"
+                );
+                super::probe::verify_remote(origin, &check.proof).await?;
+                return self.leadership().verified(epoch, check, Instant::now());
+            }
+            Admission::Propose(member) => {
+                ensure!(
+                    self.leader_term() == Some(epoch),
+                    "controller lease changed"
+                );
+                consensus.change(Change::Add(member)).await?;
+            }
         }
         // Adding a second voter changes quorum immediately. It needs this committed
         // configuration to start, before the leader can regain a majority.
@@ -250,7 +334,7 @@ impl Cluster {
         }
         if matches!(action, Action::Invite) {
             let mut active = self.leadership();
-            active.term.ok_or_else(not_leader)?;
+            active.epoch.ok_or_else(not_leader)?;
             let voter = consensus.member(self.id()).ok_or_else(not_leader)?;
             let secret = active.invitations.issue(Instant::now())?;
             let ticket =
@@ -343,7 +427,194 @@ impl Cluster {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cluster::wire;
+    use crate::cluster::{Address, wire};
+
+    fn proxy_candidate(origin: &str) -> Member {
+        wire::identity("candidate".into(), Some(origin.parse().unwrap()))
+            .unwrap()
+            .me
+    }
+
+    #[test]
+    fn proxy_invitation_rejects_an_occupied_origin_before_consuming_the_ticket() {
+        let mut active = Leadership {
+            epoch: Some(1),
+            ..Leadership::default()
+        };
+        let now = Instant::now();
+        let secret = active.invitations.issue(now).unwrap();
+        let occupied = proxy_candidate("https://hk.example.com");
+        let mut registry = Registry::default();
+        registry.members.insert(occupied.id, occupied);
+
+        let duplicate = proxy_candidate("https://hk.example.com");
+        let check = |m: &Member| json!({"member":m,"token":secret,"check":true,"proof":token()});
+        let mut data = check(&duplicate);
+        data["member"]["addr"] = json!("https://HK.example.com:443");
+        let invites = &mut active.invitations;
+        assert!(invites.accept(duplicate.id, data, &registry, now).is_err());
+        let confirm = |member: &Member| json!({"member":member,"token":secret,"confirm":true});
+        assert_eq!(
+            invites
+                .accept(duplicate.id, confirm(&duplicate), &registry, now)
+                .unwrap(),
+            Admission::Reply(json!({"rejected":true}))
+        );
+
+        let other = proxy_candidate("https://tokyo.example.com");
+        let mut alias = confirm(&other);
+        alias["member"]["addr"] = json!("https://other.example.com");
+        assert_eq!(
+            invites.accept(other.id, alias, &registry, now).unwrap(),
+            Admission::Reply(json!({"rejected":true}))
+        );
+        let Admission::Verify(probe) = invites
+            .accept(other.id, check(&other), &registry, now)
+            .unwrap()
+        else {
+            panic!("proxy must be probed before admission");
+        };
+        assert_eq!(
+            active.verified(1, probe, now).unwrap(),
+            json!({"checked":true})
+        );
+        assert_eq!(
+            active
+                .invitations
+                .accept(other.id, confirm(&other), &registry, now)
+                .unwrap(),
+            Admission::Propose(other)
+        );
+    }
+
+    #[test]
+    fn proxy_requires_a_successful_probe_and_an_exact_one_time_confirmation() {
+        let mut active = Leadership {
+            epoch: Some(1),
+            ..Leadership::default()
+        };
+        let now = Instant::now();
+        let secret = active.invitations.issue(now).unwrap();
+        let other = active.invitations.issue(now).unwrap();
+        let registry = Registry::default();
+        let member = proxy_candidate("https://hk.example.com");
+        let confirm = |m: &Member, ticket: &str| json!({"member":m,"token":ticket,"confirm":true});
+        let rejected = Admission::Reply(json!({"rejected":true}));
+        let accept = |active: &mut Leadership, data| {
+            active.invitations.accept(member.id, data, &registry, now)
+        };
+        for mut data in [
+            json!({"check":true}),
+            json!({"check":true,"proof":null}),
+            json!({"check":true,"proof":"ab"}),
+            json!({"check":true,"proof":"x".repeat(64)}),
+            json!({"proof":token()}),
+            json!({"confirm":true,"proof":token()}),
+        ] {
+            data["member"] = json!(member);
+            data["token"] = json!(secret);
+            assert!(accept(&mut active, data).is_err());
+        }
+        let proof = token();
+        let check = json!({"member":member,"token":secret,"check":true,"proof":proof});
+        let Admission::Verify(probe) = accept(&mut active, check).unwrap() else {
+            panic!("proxy preflight cannot approve itself");
+        };
+        assert_eq!(probe.proof, proof);
+        assert_eq!(
+            accept(&mut active, confirm(&member, &secret)).unwrap(),
+            rejected
+        );
+        active.verified(1, probe, now).unwrap();
+        for data in [
+            json!({"member":member,"token":secret}),
+            json!({"member":member,"token":secret,"check":false}),
+        ] {
+            assert!(accept(&mut active, data).is_err());
+        }
+        assert_eq!(
+            accept(&mut active, confirm(&member, &other)).unwrap(),
+            rejected
+        );
+        let replacement = proxy_candidate("https://hk.example.com");
+        for changed in [
+            Member {
+                key: replacement.key,
+                ..member.clone()
+            },
+            Member {
+                cert: replacement.cert,
+                ..member.clone()
+            },
+            Member {
+                addr: Some("https://hk.example.com:8443".parse().unwrap()),
+                ..member.clone()
+            },
+            Member {
+                name: "renamed".into(),
+                ..member.clone()
+            },
+        ] {
+            assert!(valid_member(&changed));
+            assert_eq!(
+                accept(&mut active, confirm(&changed, &secret)).unwrap(),
+                rejected
+            );
+        }
+        assert_eq!(
+            accept(&mut active, confirm(&member, &secret)).unwrap(),
+            Admission::Propose(member.clone())
+        );
+        assert_eq!(
+            accept(&mut active, confirm(&member, &secret)).unwrap(),
+            rejected
+        );
+    }
+
+    #[test]
+    fn proxy_proof_expires_and_cannot_cross_a_lease_or_ticket_boundary() {
+        let mut active = Leadership {
+            epoch: Some(2),
+            ..Leadership::default()
+        };
+        let now = Instant::now();
+        let secret = active.invitations.issue(now).unwrap();
+        let registry = Registry::default();
+        let member = proxy_candidate("https://hk.example.com");
+        let check = |active: &mut Leadership, at| {
+            let data = json!({"member":member,"token":secret,"check":true,"proof":token()});
+            let Admission::Verify(probe) = active
+                .invitations
+                .accept(member.id, data, &registry, at)
+                .unwrap()
+            else {
+                panic!("expected a new reverse probe");
+            };
+            probe
+        };
+        let refused = |active: &mut Leadership, at| {
+            let data = json!({"member":member,"token":secret,"confirm":true});
+            assert_eq!(
+                active
+                    .invitations
+                    .accept(member.id, data, &registry, at)
+                    .unwrap(),
+                Admission::Reply(json!({"rejected":true}))
+            );
+        };
+        let old = check(&mut active, now);
+        assert!(active.verified(1, old, now).is_err());
+        refused(&mut active, now);
+        let probe = check(&mut active, now);
+        active.verified(2, probe, now).unwrap();
+        let expired = now + PROOF_LIFETIME;
+        refused(&mut active, expired);
+        let probe = check(&mut active, expired);
+        active.verified(2, probe, expired).unwrap();
+        let retry = check(&mut active, expired);
+        refused(&mut active, expired);
+        assert!(active.verified(2, retry, now + LIFETIME).is_err());
+    }
 
     #[test]
     fn candidate_preflight_leaves_one_real_join_and_rejects_replay() {
@@ -419,7 +690,7 @@ mod tests {
         let now = Instant::now();
         let secret = invites.issue(now).unwrap();
         let addr = Some("127.0.0.1:9443".parse().unwrap());
-        let candidate = wire::identity("candidate".into(), addr).unwrap();
+        let candidate = wire::identity("candidate".into(), addr.clone()).unwrap();
         let occupied = wire::identity("other".into(), addr).unwrap();
         let member = candidate.me;
         let registry = Registry::default();
@@ -470,6 +741,8 @@ mod tests {
             json!({"confirm":true,"check":false}),
             json!({"confirm":true,"extra":true}),
             json!({"check":true,"extra":true}),
+            json!({"check":true,"proof":token()}),
+            json!({"proof":null}),
             json!({"extra":true}),
         ] {
             data["token"] = json!(secret);
@@ -571,7 +844,7 @@ mod tests {
         }
         for addr in ["0.0.0.0:9443", "127.0.0.1:0", "192.0.2.1:9443"] {
             assert!(!valid_member(&Member {
-                addr: Some(addr.parse().unwrap()),
+                addr: Some(Address::Direct(addr.parse().unwrap())),
                 ..member.clone()
             }));
         }

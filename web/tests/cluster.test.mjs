@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { joinCommand, memberLabels, summarizeCluster } from '../src/lib/cluster.ts'
+import { candidateAddress, joinCommand, memberLabels, summarizeCluster } from '../src/lib/cluster.ts'
 
 const now = Date.UTC(2027, 0, 2, 12) / 1000
 const traffic = { now, available: true, down: 8, up: 3, online: 2, today: 40, month: 70, total: 125, days: [], live: [] }
@@ -57,6 +57,36 @@ test('a fresh sample from the previous UTC day cannot inflate today’s usage', 
   })
   assert.equal(summary.usage.count, 0)
   assert.equal(summary.live.count, 1)
+})
+
+test('HTTPS candidates use one canonical origin for the address and quoted join argument', () => {
+  assert.equal(candidateAddress('HTTPS://HK-2.Example.COM:00443/'), 'https://hk-2.example.com')
+  assert.equal(candidateAddress('https://2.a1:00001'), 'https://2.a1:1')
+  assert.equal(candidateAddress('https://a.b:65535/'), 'https://a.b:65535')
+  const command = joinCommand("北'区", 'https://HK.Example.com:8443/', 'A_b-12')
+  assert.ok(command.endsWith(" cluster join '北'\\''区' 'https://hk.example.com:8443' <<< 'A_b-12'"))
+})
+
+test('join rejects ambiguous or unsafe origins before building a command', () => {
+  for (const addr of [
+    'hk.example.org', 'hk.example.org:443', 'http://hk.example.org', 'wss://hk.example.org',
+    'https://user:pass@hk.example.org', 'https://@hk.example.org', 'https://hk.example.org/cluster/v1',
+    'https://hk.example.org/.', 'https://hk.example.org//', 'https://hk.example.org?', 'https://hk.example.org/#',
+    'https://hk.example.org\\', 'https://hk.%65xample.org', 'https://hk.example.org;id', "https://hk.example.org'$(id)",
+    'https://hk.example.org ', ' https://hk.example.org', 'https://hk.\texample.org', 'https://hk.example.org\n',
+    'https://hk.example.org\0', 'https://hk.\u202eexample.org', 'https://例子.org',
+    'https://127.0.0.1', 'https://[::1]:443', 'https://127.1', 'https://a.0xff', 'https://a.0x', 'https://a.123',
+    'https://localhost', 'https://hk..org', 'https://hk.org.', 'https://-hk.org', 'https://hk-.org', 'https://h_k.org',
+    'https://hk.org:', 'https://hk.org:0', 'https://hk.org:+443', 'https://hk.org:000443', 'https://hk.org:65536',
+  ]) assert.throws(() => joinCommand('南', addr, 'abc'), addr)
+})
+
+test('HTTPS voter names respect both label and full DNS length limits', () => {
+  const label = 'a'.repeat(63)
+  const host = `${label}.${label}.${label}.${'b'.repeat(61)}`
+  assert.equal(candidateAddress(`https://${host}`), `https://${host}`)
+  assert.throws(() => candidateAddress(`https://${host}b`))
+  assert.throws(() => candidateAddress(`https://${label}b.org`))
 })
 
 test('join keeps shell metacharacters inside a single argument and sends the secret via stdin', () => {

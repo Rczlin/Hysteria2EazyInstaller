@@ -407,6 +407,7 @@ where
 
 fn valid_registry(registry: &Registry, me: &Member) -> bool {
     matches_member(registry, me)
+        && registry.unique_proxy_origins()
         && registry.members.values().any(|m| m.addr.is_some())
         && registry
             .members

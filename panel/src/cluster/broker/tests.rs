@@ -174,6 +174,23 @@ fn cached_discovery_accepts_label_edits_but_not_replaced_identity_keys() {
     assert!(load_peers(root.path(), &agent).is_err());
 }
 
+#[test]
+fn agent_rejects_cached_voters_sharing_a_proxy_origin() {
+    let agent = wire::identity("agent".into(), None).unwrap();
+    let voter =
+        |origin: &str| wire::identity("voter".into(), Some(origin.parse().unwrap())).unwrap();
+    let mut registry = voter("https://hk.example.com").seed;
+    registry.members.insert(agent.me.id, agent.me.clone());
+    let root = tempfile::tempdir().unwrap();
+    save_peers(root.path(), &registry).unwrap();
+    assert_eq!(load_peers(root.path(), &agent).unwrap(), registry);
+
+    let duplicate = voter("https://HK.example.com:443").me;
+    registry.members.insert(duplicate.id, duplicate);
+    save_peers(root.path(), &registry).unwrap();
+    assert!(load_peers(root.path(), &agent).is_err());
+}
+
 fn voters_for_test(count: u16) -> Registry {
     let mut registry = Registry::default();
     for port in 1..=count {
@@ -281,4 +298,23 @@ async fn ordinary_edits_do_not_require_quorum_but_replaced_pins_do() {
     assert!(corroborated(&trusted, &edited, 2, None, Instant::now(), unavailable).await);
     edited.members.get_mut(&1).unwrap().addr = Some(([127, 0, 0, 1], 9999).into());
     assert!(!corroborated(&trusted, &edited, 2, None, Instant::now(), unavailable).await);
+}
+
+#[tokio::test]
+async fn proxy_port_or_certificate_changes_require_previous_voters() {
+    let addr = Some("https://hk.example.com".parse().unwrap());
+    let trusted = wire::identity("voter".into(), addr.clone()).unwrap().seed;
+    let id = trusted.preferred;
+    let mut edited = trusted.clone();
+    let unavailable = |_| std::future::ready(None);
+    edited.members.get_mut(&id).unwrap().name = "renamed".into();
+    assert!(corroborated(&trusted, &edited, id, None, Instant::now(), unavailable).await);
+    edited.members.get_mut(&id).unwrap().addr =
+        Some("https://hk.example.com:8443".parse().unwrap());
+    assert!(!corroborated(&trusted, &edited, id, None, Instant::now(), unavailable).await);
+    let replacement = wire::identity("voter".into(), addr).unwrap().me;
+    let peer = edited.members.get_mut(&id).unwrap();
+    peer.addr = replacement.addr;
+    peer.cert = replacement.cert;
+    assert!(!corroborated(&trusted, &edited, id, None, Instant::now(), unavailable).await);
 }
