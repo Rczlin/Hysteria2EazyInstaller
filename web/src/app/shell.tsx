@@ -1,7 +1,8 @@
 import { lazy, Suspense, useCallback, useEffect, useState, type ReactNode } from 'react'
-import { ArrowLeft, Ellipsis, LogOut } from 'lucide-react'
+import { ArrowLeft, Ellipsis, LogOut, Network } from 'lucide-react'
 import { post, useNodeWriteGuard, useQuery } from '@/lib/api'
 import { panelConnection } from '@/lib/connection'
+import { ClusterSetupDialog, ClusterSetupResult, type Enrollment } from '@/components/cluster-setup'
 import { Brand, Callout, ConfirmDialog, NodeStatus, type Confirmation } from '@/components/shared'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -80,6 +81,8 @@ function focusContent() {
 export function AppShell({ themeSwitch, ...props }: ShellProps) {
   const [targets] = useState(() => new URLSearchParams(location.search).getAll('node'))
   const [confirmation, setConfirmation] = useState<Confirmation>()
+  const [setup, setSetup] = useState(false)
+  const [enrollment, setEnrollment] = useState<Enrollment>()
   // A blocked Back gesture must not replace an open or submitting dialog.
   const confirm = useCallback((value: Confirmation) => {
     setConfirmation(current => current ?? value)
@@ -91,6 +94,9 @@ export function AppShell({ themeSwitch, ...props }: ShellProps) {
     })
   }
   const controls = <div className="app-controls">
+    {!props.user.cluster && <Button variant="outline" className="cluster-trigger" aria-haspopup="dialog" onClick={() => setSetup(true)}>
+      <Network aria-hidden />集群
+    </Button>}
     {themeSwitch}
     <Button variant="ghost" size="icon" onClick={logout} title="退出登录" aria-label="退出登录"><LogOut /></Button>
   </div>
@@ -104,11 +110,14 @@ export function AppShell({ themeSwitch, ...props }: ShellProps) {
     location.replace(url.href)
   }, [staleTarget])
   if (staleTarget) return null
+  // Stop all standalone polls before the listener closes or changes sessions.
+  if (enrollment) return <ClusterSetupResult {...enrollment} />
 
   return <>
     {props.user.cluster
       ? <ClusterShell {...props} controls={controls} confirm={confirm} targets={targets} />
       : <NodeShell {...props} controls={controls} confirm={confirm} />}
+    {setup && <ClusterSetupDialog close={() => setSetup(false)} complete={setEnrollment} />}
     {confirmation && <ConfirmDialog confirmation={confirmation} close={() => setConfirmation(undefined)} />}
   </>
 }

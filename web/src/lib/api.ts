@@ -140,6 +140,23 @@ export function checkUpdates() {
   return request<Updates>('updates')
 }
 
+type ClusterSetupAction =
+  | { action: 'create'; name: string; addr: string }
+  | { action: 'join'; name: string; addr: string | null; ticket: string }
+  | { action: 'recover' }
+
+function getClusterSetup(signal: AbortSignal) {
+  return request<{ name: string; addr: string; pending: boolean }>('cluster-setup', undefined, signal)
+}
+
+export function useClusterSetup() {
+  return useData(getClusterSetup, 0)
+}
+
+export function setupCluster(data: ClusterSetupAction) {
+  return request<{ id: string }>('cluster-setup', data)
+}
+
 export function clusterAction(data: ClusterAction): Promise<{ ticket?: string; expires?: number }> {
   return request('cluster', data)
 }

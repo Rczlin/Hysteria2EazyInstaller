@@ -12,6 +12,124 @@ fn a_dashboard_losing_its_term_reports_unavailability_not_bad_credentials() {
 }
 
 #[test]
+fn setup_requires_a_standalone_dashboard_and_a_private_transport() {
+    let local = DashboardControl::new("127.0.0.1:8080".parse().unwrap());
+    let public = DashboardControl::new("0.0.0.0:8080".parse().unwrap());
+    let mut request = access::Request {
+        ip: "127.0.0.1".parse().unwrap(),
+        secure: false,
+        tunneled: false,
+    };
+    assert!(local.allow_setup(false, &request).is_ok());
+    assert_eq!(
+        public.allow_setup(false, &request).unwrap_err().0,
+        StatusCode::FORBIDDEN
+    );
+    request.ip = "192.0.2.17".parse().unwrap();
+    assert!(local.allow_setup(false, &request).is_err());
+    assert!(public.allow_setup(false, &request).is_err());
+    request.secure = true;
+    assert!(public.allow_setup(false, &request).is_ok());
+    assert!(public.allow_setup(true, &request).is_err());
+    request.tunneled = true;
+    assert!(local.allow_setup(false, &request).is_ok());
+}
+
+#[tokio::test]
+async fn disconnect_cannot_cancel_enrollment_or_allow_a_competing_update() {
+    let control = DashboardControl::new("127.0.0.1:8080".parse().unwrap());
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let (finish, commit) = tokio::sync::oneshot::channel();
+    let request = tokio::spawn({
+        let control = control.clone();
+        async move {
+            control
+                .change(PanelChange::Setup, async move {
+                    started.send(()).unwrap();
+                    commit.await.unwrap();
+                    Ok(json!({"id":"7"}))
+                })
+                .await
+        }
+    });
+    ready.await.unwrap();
+    request.abort();
+    assert!(request.await.unwrap_err().is_cancelled());
+    for change in [PanelChange::Setup, PanelChange::Upgrade] {
+        let error = control
+            .change(change, async { Ok(json!({})) })
+            .await
+            .unwrap_err();
+        assert_eq!(error.0, StatusCode::CONFLICT);
+    }
+    finish.send(()).unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(1), control.changes.acquire())
+        .await
+        .unwrap();
+    assert!(result.is_err());
+    assert_eq!(
+        control.active().unwrap_err().0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+}
+
+#[tokio::test]
+async fn failed_setup_allows_retry_and_the_success_reply_survives_keep_alive() {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let control = DashboardControl::new(address);
+    let failure = control
+        .change(PanelChange::Setup, async { Err(invalid("邀请无效")) })
+        .await
+        .unwrap_err();
+    assert_eq!(failure.0, StatusCode::BAD_REQUEST);
+    assert!(control.active().is_ok());
+
+    let handle = control.handle.clone();
+    let app = Router::new().route(
+        "/",
+        get(|| async { StatusCode::NO_CONTENT }).post(move || async move {
+            control
+                .change(PanelChange::Setup, async { Ok(json!({"id":"9"})) })
+                .await
+                .map(Json)
+        }),
+    );
+    let server = tokio::spawn(
+        axum_server::from_tcp(listener)
+            .handle(handle)
+            .serve(app.into_make_service()),
+    );
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let mut client = tokio::io::BufReader::new(stream);
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut reply = String::new();
+        while !reply.ends_with("\r\n\r\n") {
+            assert_ne!(client.read_line(&mut reply).await.unwrap(), 0);
+        }
+        assert!(reply.starts_with("HTTP/1.1 204"));
+        client
+            .write_all(b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        reply.clear();
+        client.read_to_string(&mut reply).await.unwrap();
+        assert!(reply.starts_with("HTTP/1.1 200"));
+        assert_eq!(reply.split_once("\r\n\r\n").unwrap().1, r#"{"id":"9"}"#);
+        server.await.unwrap().unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
 fn scoped_requests_never_fall_back_to_the_local_node() {
     let mut h = HeaderMap::new();
     assert_eq!(node_target(&h, None).unwrap(), None);
@@ -43,6 +161,8 @@ async fn agents_reject_admin_operations_and_wrong_method_payloads() {
         ("password", json!({"current":"secret", "password":"other"})),
         ("logout", json!({})),
         ("cluster", json!({"action":"promote"})),
+        ("cluster-setup", Value::Null),
+        ("cluster-setup", json!({"action":"recover"})),
         ("session", Value::Null),
         ("login-audit", Value::Null),
         ("updates", Value::Null),

@@ -23,7 +23,7 @@ import '@/styles/cluster.css'
 
 type ClusterProps = { onSelect: (id: string, name: string) => void; confirm: (value: Confirmation) => void }
 type Edit = { node: MemberReport; trigger?: HTMLElement }
-type Invitation = { command: string; expires: number }
+type Invitation = { value: string; expires: number }
 const totals = [['today', '今日'], ['month', '本月'], ['total', '累计']] as const
 const batchActions = [
   ['start', '启动', '将按各节点的当前配置启动 Hysteria 2。'],
@@ -36,66 +36,84 @@ const twoVoters = '只有两台投票节点时，任一台离线都会使面板�
 const relogin = '切换后请访问新主控自己的面板地址，用该机的面板密码重新登录。集群通信地址不是面板地址。'
 const clock = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'medium', hourCycle: 'h23' })
 
+function InviteCopy({ value, command }: { value: string; command: boolean }) {
+  const [reveal, setReveal] = useState(false)
+  useEffect(() => {
+    if (!reveal) return
+    function hide() {
+      if (document.hidden) setReveal(false)
+    }
+    document.addEventListener('visibilitychange', hide)
+    return () => document.removeEventListener('visibilitychange', hide)
+  }, [reveal])
+  return <>
+    <Toolbar>
+      <CopyButton primary value={value} label={command ? '复制加入命令' : '复制邀请码'} />
+      <Button variant="outline" aria-expanded={reveal} onClick={() => setReveal(!reveal)}>
+        {reveal ? '隐藏' : '展开'}{command ? '命令' : '邀请码'}
+      </Button>
+    </Toolbar>
+    {reveal && <pre className="terminal select-all" tabIndex={0} dir="ltr">{value}</pre>}
+  </>
+}
+
 function InviteDialog({ voters, now, close, warning }: { voters: number; now: number; close: () => void; warning: ReactNode }) {
+  const [command, setCommand] = useState(false)
   const [candidate, setCandidate] = useState(false)
   const [invitation, setInvitation] = useState<Invitation>()
-  const [reveal, setReveal] = useState(false)
-  const { run, pending, error } = useAction()
+  const webAction = useAction()
+  const commandAction = useAction()
+  const { run, pending, error } = command ? commandAction : webAction
   const disabled = pending || !!warning
   const expires = invitation?.expires
   useEffect(() => {
     if (!expires) return
     const timer = window.setTimeout(() => setInvitation(undefined), Math.max(0, expires - now) * 1000)
-    function hide() {
-      if (document.hidden) setReveal(false)
-    }
-    document.addEventListener('visibilitychange', hide)
-    return () => {
-      window.clearTimeout(timer)
-      document.removeEventListener('visibilitychange', hide)
-    }
+    return () => window.clearTimeout(timer)
   }, [expires, now])
 
   const generate: ComponentProps<'form'>['onSubmit'] = event => {
     event.preventDefault()
-    if (warning) return
-    const fields = new FormData(event.currentTarget)
+    if (disabled) return
+    const fields = command ? new FormData(event.currentTarget) : null
     void run(async () => {
-      const { name } = memberLabels(String(fields.get('name')), '')
-      const addr = candidate ? candidateAddress(String(fields.get('addr')).trim()) : null
+      const name = fields && memberLabels(String(fields.get('name')), '').name
+      const addr = fields && candidate ? candidateAddress(String(fields.get('addr')).trim()) : null
       const { ticket, expires } = await clusterAction({ action: 'invite' })
       if (!ticket || !expires || expires <= now) throw new Error('没有收到有效邀请，请重新生成。')
-      setReveal(false)
-      setInvitation({ command: joinCommand(name, addr, ticket), expires })
+      setInvitation({ value: name === null ? ticket : joinCommand(name, addr, ticket), expires })
     })
   }
 
-  return <Dialog title="邀请节点" description="在目标服务器上以 root 身份运行加入命令。原有 HY2 配置、设备密码和流量记录保留在本机。"
+  const webSteps = <p>登录目标服务器的独立面板，打开<strong>集群 → 加入集群</strong>，粘贴邀请码，填写节点名称并选择角色。尚未安装 HY2 也可加入。</p>
+  return <Dialog title="邀请节点" description="每台服务器使用一个邀请码，10 分钟内有效，仅可使用一次。原有 HY2 配置、设备密码和流量记录保留在本机。"
     onClose={close} busy={pending}>
     {warning}
     {invitation ? <div className="cluster-form">
-      <Callout tone="warning">命令包含一次性凭据，{clock.format(invitation.expires * 1000)} 到期。仅交给可信管理员，关闭窗口不会撤销邀请。</Callout>
-      <p>在目标机的 Bash 中先运行 <code>set +o history</code>，再粘贴命令。完成后清空剪贴板，并用 <code>set -o history</code> 恢复历史记录。</p>
-      {!warning && <Toolbar>
-        <CopyButton primary value={invitation.command} label="复制加入命令" />
-        <Button variant="outline" aria-expanded={reveal} onClick={() => setReveal(!reveal)}>{reveal ? '隐藏命令' : '展开命令'}</Button>
-      </Toolbar>}
-      {!warning && reveal && <pre className="terminal select-all" tabIndex={0} dir="ltr">{invitation.command}</pre>}
+      <Callout tone="warning">{command ? '命令中的邀请码' : '邀请码'}将于 {clock.format(invitation.expires * 1000)} 到期。仅交给可信管理员，关闭窗口不会撤销邀请。</Callout>
+      {command ? <p>在目标机上以 root 身份打开 Bash，先运行 <code>set +o history</code>，再粘贴命令。完成后清空剪贴板，并用 <code>set -o history</code> 恢复历史记录。</p> : webSteps}
+      {!warning && invitation.expires > now && <InviteCopy value={invitation.value} command={command} />}
     </div> : <form className="cluster-form" onSubmit={generate}>
-      <label>节点名称<Input name="name" required autoComplete="off" placeholder="例如 上海 01" disabled={disabled} /></label>
-      <Segmented label="节点角色" value={candidate} onChange={setCandidate} options={[
-        { value: false, label: '普通节点', disabled }, { value: true, label: '候选主控', disabled },
+      <Segmented label="加入方式" value={command} onChange={setCommand} options={[
+        { value: false, label: '网页加入', disabled }, { value: true, label: '未安装面板', disabled },
       ]} />
-      {candidate ? <>
-        <label>目标机的集群通信地址<Input name="addr" required placeholder="10.0.0.2:9443" autoComplete="off" spellCheck={false} disabled={disabled} /></label>
-        <p>候选主控参与投票，可以接管面板。请使用固定内网或 VPN 地址，所有投票节点间必须双向放通此 TCP 端口，并提前配置该机的面板入口和密码。</p>
-        <Callout tone="warning">新增后需 {Math.floor((voters + 1) / 2) + 1} 票。{voters === 1 ? twoVoters : '请先确认各节点可互通，以免加入后失去多数票。'}</Callout>
-      </> : <p>普通节点只需主动连接各主控的集群端口，无需开放入站管理端口，不参与投票。加入后可从此处安装或管理 HY2。</p>}
-      <p className="text-fg-muted">邀请可用于加入投票节点。请只在可信服务器上使用，切勿公开命令。</p>
+      {command ? <>
+        <p>在目标服务器上以 root 身份运行生成的命令，安装面板并加入集群。</p>
+        <label>节点名称<Input name="name" required autoComplete="off" placeholder="例如 上海 01" disabled={disabled} /></label>
+        <Segmented label="节点角色" value={candidate} onChange={setCandidate} options={[
+          { value: false, label: '普通节点', disabled }, { value: true, label: '候选主控', disabled },
+        ]} />
+        {candidate ? <>
+          <label>目标机的集群通信地址<Input name="addr" required placeholder="10.0.0.2:9443" autoComplete="off" spellCheck={false} disabled={disabled} /></label>
+          <p>请使用固定内网或 VPN 地址，所有投票节点间必须双向放通此 TCP 端口，并提前配置该机的面板入口和密码。</p>
+        </> : <p>普通节点只需主动连接各主控的集群端口，无需开放入站管理端口，不参与投票。加入后可从此处安装或管理 HY2。</p>}
+      </> : webSteps}
+      {(!command || candidate) && <Callout tone="warning">候选主控可接管面板。若加入一台候选主控，多数票需 {Math.floor((voters + 1) / 2) + 1} 票。{voters === 1 ? twoVoters : '请先确认所有投票节点可双向互通，以免加入后失去多数票。'}</Callout>}
+      <p className="text-fg-muted">邀请码可用于加入候选主控。请只在可信服务器上使用，切勿公开{command ? '命令' : '邀请码'}。</p>
       <Callout>{error}</Callout>
       <Toolbar className="justify-end">
         <Button variant="outline" disabled={pending} onClick={close}>取消</Button>
-        <Button type="submit" disabled={disabled}>{pending && <Spinner />}生成一次性命令</Button>
+        <Button type="submit" disabled={disabled}>{pending && <Spinner />}{command ? '生成一次性命令' : '生成邀请码'}</Button>
       </Toolbar>
     </form>}
   </Dialog>

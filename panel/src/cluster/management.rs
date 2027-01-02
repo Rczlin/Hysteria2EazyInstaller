@@ -17,6 +17,12 @@ const LIFETIME: Duration = Duration::from_secs(600);
 #[derive(Default)]
 struct Invitations(BTreeMap<[u8; 32], Instant>);
 
+#[derive(Debug, PartialEq)]
+enum Admission {
+    Reply(Value),
+    Propose(Member),
+}
+
 impl Invitations {
     fn issue(&mut self, now: Instant) -> Result<String, ApiError> {
         self.0.retain(|_, expires| *expires > now);
@@ -35,24 +41,60 @@ impl Invitations {
     fn accept(
         &mut self,
         from: u64,
-        data: Value,
+        mut data: Value,
         registry: &Registry,
         now: Instant,
-    ) -> Result<Member> {
+    ) -> Result<Admission> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Join {
             token: String,
             member: Member,
+            #[serde(default)]
+            check: bool,
         }
-        let Join { token, member } = serde_json::from_value(data)?;
+        let confirm = match data.as_object_mut().and_then(|o| o.remove("confirm")) {
+            None => false,
+            Some(Value::Bool(true)) if data.get("check").is_none() => true,
+            Some(_) => anyhow::bail!("invalid join confirmation"),
+        };
+        let Join {
+            token,
+            member,
+            check,
+        } = serde_json::from_value(data)?;
+        if check || confirm {
+            ensure!(member.addr.is_some(), "not a candidate");
+        }
+        // Only a definitive validation failure before submission lets a web
+        // candidate discard its pending identity. Proposal errors are ambiguous.
+        let digest = match self.validate(from, &token, &member, registry, now) {
+            Err(_) if confirm => return Ok(Admission::Reply(json!({"rejected":true}))),
+            result => result?,
+        };
+        if check {
+            return Ok(Admission::Reply(json!({"checked":true})));
+        }
+        // Burn the ticket before proposing: a timed-out change may still commit.
+        self.0.remove(&digest);
+        Ok(Admission::Propose(member))
+    }
+
+    fn validate(
+        &self,
+        from: u64,
+        token: &str,
+        member: &Member,
+        registry: &Registry,
+        now: Instant,
+    ) -> Result<[u8; 32]> {
         ensure!(token.len() == 64, "invalid invitation");
         let digest: [u8; 32] = Sha256::digest(token).into();
         ensure!(
             self.0.get(&digest).is_some_and(|t| *t > now),
             "invalid or expired invitation"
         );
-        ensure!(from == member.id && valid_member(&member), "invalid member");
+        ensure!(from == member.id && valid_member(member), "invalid member");
         ensure!(
             !registry.members.values().any(|m| {
                 m.id == from
@@ -62,9 +104,7 @@ impl Invitations {
             }),
             "member already registered"
         );
-        // Burn the ticket before proposing: a timed-out change may still commit.
-        self.0.remove(&digest);
-        Ok(member)
+        Ok(digest)
     }
 }
 
@@ -143,14 +183,17 @@ impl Cluster {
             .consensus
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("not a voter"))?;
-        let member = {
+        let admission = {
             let mut active = self.leadership();
             ensure!(active.term.is_some(), "not the controller");
             active
                 .invitations
                 .accept(from, data, &consensus.registry(), Instant::now())?
         };
-        consensus.change(Change::Add(member)).await?;
+        match admission {
+            Admission::Reply(reply) => return Ok(reply),
+            Admission::Propose(member) => consensus.change(Change::Add(member)).await?,
+        }
         // Adding a second voter changes quorum immediately. It needs this committed
         // configuration to start, before the leader can regain a majority.
         Ok(serde_json::to_value(consensus.registry())?)
@@ -208,8 +251,10 @@ impl Cluster {
         if matches!(action, Action::Invite) {
             let mut active = self.leadership();
             active.term.ok_or_else(not_leader)?;
+            let voter = consensus.member(self.id()).ok_or_else(not_leader)?;
             let secret = active.invitations.issue(Instant::now())?;
-            let ticket = cli::invitation(&self.identity, &secret).map_err(internal)?;
+            let ticket =
+                cli::invitation(&self.identity.cluster, &voter, &secret).map_err(internal)?;
             return Ok(
                 json!({"ticket":ticket,"expires":Utc::now().timestamp() + LIFETIME.as_secs() as i64}),
             );
@@ -301,6 +346,149 @@ mod tests {
     use crate::cluster::wire;
 
     #[test]
+    fn candidate_preflight_leaves_one_real_join_and_rejects_replay() {
+        let mut invites = Invitations::default();
+        let now = Instant::now();
+        let secret = invites.issue(now).unwrap();
+        let candidate = wire::identity("candidate".into(), Some("127.0.0.1:9443".parse().unwrap()))
+            .unwrap()
+            .me;
+        let registry = Registry::default();
+        let request = || json!({"member":candidate,"token":secret});
+        let mut check = request();
+        check["check"] = json!(true);
+        assert_eq!(
+            invites
+                .accept(candidate.id, check.clone(), &registry, now)
+                .unwrap(),
+            Admission::Reply(json!({"checked":true}))
+        );
+        let joined = invites
+            .accept(candidate.id, request(), &registry, now)
+            .unwrap();
+        assert_eq!(joined, Admission::Propose(candidate.clone()));
+        assert!(invites.accept(candidate.id, check, &registry, now).is_err());
+        assert!(
+            invites
+                .accept(candidate.id, request(), &registry, now)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn preflight_validates_the_candidate_and_never_commits_a_malformed_check() {
+        let mut invites = Invitations::default();
+        let now = Instant::now();
+        let secret = invites.issue(now).unwrap();
+        let identity =
+            wire::identity("candidate".into(), Some("127.0.0.1:9443".parse().unwrap())).unwrap();
+        let member = identity.me;
+        let registry = Registry::default();
+        let request = |check: Value| json!({"member":member,"token":secret,"check":check});
+        for malformed in [Value::Null, json!("true"), json!(1)] {
+            assert!(
+                invites
+                    .accept(member.id, request(malformed), &registry, now)
+                    .is_err()
+            );
+        }
+        let check = || request(json!(true));
+        assert!(invites.accept(0, check(), &registry, now).is_err());
+        let mut nonvoter = check();
+        nonvoter["member"]["addr"] = Value::Null;
+        assert!(invites.accept(member.id, nonvoter, &registry, now).is_err());
+        assert!(
+            invites
+                .accept(member.id, check(), &identity.seed, now)
+                .is_err()
+        );
+        assert!(
+            invites
+                .accept(member.id, check(), &registry, now + LIFETIME)
+                .is_err()
+        );
+        let joined = invites
+            .accept(member.id, request(json!(false)), &registry, now)
+            .unwrap();
+        assert_eq!(joined, Admission::Propose(member));
+    }
+
+    #[test]
+    fn candidate_confirmation_reports_definitive_rejections_and_proposes_once() {
+        let mut invites = Invitations::default();
+        let now = Instant::now();
+        let secret = invites.issue(now).unwrap();
+        let addr = Some("127.0.0.1:9443".parse().unwrap());
+        let candidate = wire::identity("candidate".into(), addr).unwrap();
+        let occupied = wire::identity("other".into(), addr).unwrap();
+        let member = candidate.me;
+        let registry = Registry::default();
+        let request = || json!({"member":member,"token":secret,"confirm":true});
+        let rejected = Admission::Reply(json!({"rejected":true}));
+        let mut bad_token = request();
+        bad_token["token"] = json!("invalid");
+        let mut bad_member = request();
+        bad_member["member"]["name"] = json!("");
+        for (data, view, at) in [
+            (bad_token, &registry, now),
+            (bad_member, &registry, now),
+            (request(), &candidate.seed, now),
+            (request(), &occupied.seed, now),
+            (request(), &registry, now + LIFETIME),
+        ] {
+            assert_eq!(invites.accept(member.id, data, view, at).unwrap(), rejected);
+        }
+        assert_eq!(
+            invites
+                .accept(member.id, request(), &registry, now)
+                .unwrap(),
+            Admission::Propose(member.clone())
+        );
+        assert_eq!(
+            invites
+                .accept(member.id, request(), &registry, now)
+                .unwrap(),
+            rejected
+        );
+    }
+
+    #[test]
+    fn malformed_confirmation_or_unknown_fields_never_consume_an_invitation() {
+        let mut invites = Invitations::default();
+        let now = Instant::now();
+        let secret = invites.issue(now).unwrap();
+        let registry = Registry::default();
+        let member = wire::identity("candidate".into(), Some("127.0.0.1:9443".parse().unwrap()))
+            .unwrap()
+            .me;
+        let request = || json!({"member":member,"token":secret});
+        for mut data in [
+            json!({"confirm":false}),
+            json!({"confirm":null}),
+            json!({"confirm":"true"}),
+            json!({"confirm":true,"check":true}),
+            json!({"confirm":true,"check":false}),
+            json!({"confirm":true,"extra":true}),
+            json!({"check":true,"extra":true}),
+            json!({"extra":true}),
+        ] {
+            data["token"] = json!(secret);
+            data["member"] = json!(member);
+            assert!(invites.accept(member.id, data, &registry, now).is_err());
+        }
+        let mut ordinary = request();
+        ordinary["confirm"] = json!(true);
+        ordinary["member"]["addr"] = Value::Null;
+        assert!(invites.accept(member.id, ordinary, &registry, now).is_err());
+        assert_eq!(
+            invites
+                .accept(member.id, request(), &registry, now)
+                .unwrap(),
+            Admission::Propose(member)
+        );
+    }
+
+    #[test]
     fn enrollment_consumes_a_ticket_once_even_for_a_different_identity() {
         let mut invites = Invitations::default();
         let now = Instant::now();
@@ -312,7 +500,7 @@ mod tests {
         let accepted = invites
             .accept(first.id, request(&first), &registry, now)
             .unwrap();
-        assert_eq!(accepted, first);
+        assert_eq!(accepted, Admission::Propose(first.clone()));
         assert!(
             invites
                 .accept(first.id, request(&first), &registry, now)

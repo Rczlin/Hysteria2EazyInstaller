@@ -1,0 +1,27 @@
+@layer theme, base, components, utilities;
+@layer components {
+  .cluster-setup { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--gap-tight); line-height: 1.65; }
+  .cluster-setup label { display: grid; gap: 6px; font-weight: 550; }
+  .cluster-setup p { color: var(--fg-muted); }
+  .cluster-inviter {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: 4px 12px;
+    padding: var(--gap-tight);
+    background: var(--surface-2);
+    border-radius: var(--radius-control);
+    overflow-wrap: anywhere;
+  }
+  .cluster-inviter span { color: var(--fg-muted); }
+  .cluster-setup .cluster-consent { grid-template-columns: auto 1fr; gap: 10px; cursor: pointer; }
+  .cluster-consent input { margin-top: 3px; width: 17px; height: 17px; cursor: inherit; }
+  .cluster-consent:has(:disabled) { color: var(--fg-muted); cursor: not-allowed; }
+  @media (min-width: 1024px) {
+    .dashboard .app-controls:has(.cluster-trigger) { flex-wrap: wrap; }
+    .dashboard .cluster-trigger { flex-basis: 100%; }
+  }
+  @media (max-width: 430px) {
+    .app-bar:has(.cluster-trigger) .brand { font-size: 0; gap: 0; }
+    .cluster-trigger svg { display: none; }
+  }
+}

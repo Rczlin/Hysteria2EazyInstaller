@@ -30,6 +30,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+use tokio::sync::Semaphore;
 
 static WEB: Dir = include_dir!("$CARGO_MANIFEST_DIR/../web/dist");
 const VERSION: &str = match option_env!("HY2_BUILD") {
@@ -40,6 +41,7 @@ const CERT: &str = "/etc/hy2-panel/panel.crt";
 const KEY: &str = "/etc/hy2-panel/panel.key";
 const NODE_HEADER: &str = "x-hy2-node";
 const ROLE_INTERVAL: Duration = Duration::from_millis(200);
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 struct Panel {
     audit: Arc<audit::Audit>,
@@ -47,6 +49,7 @@ struct Panel {
     traffic: traffic::Traffic,
     cluster: Option<cluster::Cluster>,
     term: u64,
+    control: DashboardControl,
     access: access::Access,
     pin: String,
 }
@@ -195,11 +198,85 @@ fn controller_term(term: u64, current: Option<u64>) -> Result<(), ApiError> {
     Ok(())
 }
 
+enum PanelChange {
+    Setup,
+    Upgrade,
+}
+
+#[derive(Clone)]
+struct DashboardControl {
+    loopback: bool,
+    changes: Arc<Semaphore>,
+    handle: axum_server::Handle,
+}
+
+impl DashboardControl {
+    fn new(address: SocketAddr) -> Self {
+        Self {
+            loopback: address.ip().is_loopback(),
+            changes: Arc::new(Semaphore::new(1)),
+            handle: axum_server::Handle::new(),
+        }
+    }
+
+    fn active(&self) -> Result<(), ApiError> {
+        if self.changes.is_closed() {
+            return Err(ApiError(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "本机已启用集群，请在控制节点重新登录。",
+            ));
+        }
+        Ok(())
+    }
+
+    fn allow_setup(&self, clustered: bool, request: &access::Request) -> Result<(), ApiError> {
+        if clustered {
+            return Err(invalid("本机已启用集群管理"));
+        }
+        let direct = self.loopback && request.ip.is_loopback() && !request.tunneled;
+        if !request.secure && !direct {
+            return Err(ApiError(
+                StatusCode::FORBIDDEN,
+                "请通过 HTTPS 或仅监听本机的本地面板配置集群。",
+            ));
+        }
+        Ok(())
+    }
+
+    // The task owns the gate through persistence and shutdown, even when the
+    // browser disconnects. Never queue a second change behind a stale session.
+    async fn change(
+        &self,
+        change: PanelChange,
+        operation: impl Future<Output = Result<Value, ApiError>> + Send + 'static,
+    ) -> Result<Value, ApiError> {
+        let permit =
+            self.changes.clone().try_acquire_owned().map_err(|_| {
+                ApiError(StatusCode::CONFLICT, "正在配置集群或升级面板，请稍后再试。")
+            })?;
+        let handle = self.handle.clone();
+        tokio::spawn(async move {
+            let reply = operation.await?;
+            match change {
+                PanelChange::Setup => {
+                    permit.semaphore().close();
+                    handle.graceful_shutdown(Some(DRAIN_TIMEOUT));
+                }
+                // The helper returns before systemd restarts this process.
+                PanelChange::Upgrade => permit.forget(),
+            }
+            Ok(reply)
+        })
+        .await
+        .map_err(internal)?
+    }
+}
+
 impl Panel {
     fn active(&self) -> Result<(), ApiError> {
         match &self.cluster {
             Some(c) => controller_term(self.term, c.leader_term()),
-            None => Ok(()),
+            None => self.control.active(),
         }
     }
 
@@ -238,6 +315,10 @@ async fn read_api(
             "panelPin":if request.tunneled {""} else {&p.pin},
         }),
         "cluster" => p.cluster()?.manage(json!({"action":"status"})).await?,
+        "cluster-setup" => {
+            p.control.allow_setup(p.cluster.is_some(), &request)?;
+            cluster::cli::setup_info()
+        }
         "updates" => updates::check().await?,
         "login-audit" => p.audit.snapshot().await?,
         _ => return Err(invalid("未知操作")),
@@ -294,6 +375,14 @@ async fn write_api(
     }
     unscoped(&h)?;
     match op.as_str() {
+        "cluster-setup" => {
+            p.control.allow_setup(p.cluster.is_some(), &request)?;
+            let reply = p
+                .control
+                .change(PanelChange::Setup, cluster::cli::web_setup(data))
+                .await?;
+            Ok(Json(reply).into_response())
+        }
         "cluster" if data["action"] != "promote" => {
             Ok(Json(p.cluster()?.manage(data).await?).into_response())
         }
@@ -309,7 +398,13 @@ async fn write_api(
             Ok(cookie("", secure))
         }
         "service" if data["action"] == "update-panel" => {
-            Ok(Json(helper::request(&op, data).await?).into_response())
+            let update = helper::request("service", data);
+            let reply = if p.cluster.is_none() {
+                p.control.change(PanelChange::Upgrade, update).await?
+            } else {
+                update.await?
+            };
+            Ok(Json(reply).into_response())
         }
         _ => Err(invalid("未知操作或请求格式错误")),
     }
@@ -378,6 +473,7 @@ async fn dashboard(
         traffic,
         cluster,
         term,
+        control: DashboardControl::new(address),
         access,
         pin,
     });
@@ -388,7 +484,7 @@ async fn dashboard(
         .layer(middleware::from_fn_with_state(panel.clone(), headers))
         .with_state(panel.clone())
         .into_make_service_with_connect_info::<SocketAddr>();
-    let handle = axum_server::Handle::new();
+    let handle = &panel.control.handle;
     let server = async {
         if tls {
             let config = axum_server::tls_rustls::RustlsConfig::from_pem_file(CERT, KEY).await?;
@@ -398,8 +494,6 @@ async fn dashboard(
                     .serve(app)
                     .await?;
             }
-        } else if panel.cluster.is_none() {
-            axum::serve(tokio::net::TcpListener::bind(address).await?, app).await?;
         } else if panel.active().is_ok() {
             axum_server::bind(address)
                 .handle(handle.clone())
@@ -420,7 +514,7 @@ async fn dashboard(
             }
         } => {
             // Stop accepting now; let a successful transfer finish its reply.
-            handle.graceful_shutdown(Some(Duration::from_secs(2)));
+            handle.graceful_shutdown(Some(DRAIN_TIMEOUT));
             server.await
         }
     }
@@ -428,12 +522,21 @@ async fn dashboard(
 
 async fn serve() -> Result<()> {
     let traffic = traffic::start();
-    let Some(cluster) = cluster::start(traffic.clone()).await? else {
-        return dashboard(traffic, audit::Audit::start(), None, 0).await;
+    let mut audit = None;
+    let cluster = match cluster::start(traffic.clone()).await? {
+        Some(cluster) => cluster,
+        None => {
+            let worker = audit.get_or_insert_with(audit::Audit::start);
+            dashboard(traffic.clone(), worker.clone(), None, 0).await?;
+            // The standalone listener has drained. Reload only the committed
+            // identity; a leader gets a fresh Auth and no standalone sessions.
+            cluster::start(traffic.clone())
+                .await?
+                .context("未找到已保存的集群身份")?
+        }
     };
     // Keep the sampler, Raft and outbound agent alive across terms. Only a
     // leader needs a Web configuration, password, or login audit worker.
-    let mut audit = None;
     loop {
         if let Some(term) = cluster.leader_term() {
             let audit = audit.get_or_insert_with(audit::Audit::start);

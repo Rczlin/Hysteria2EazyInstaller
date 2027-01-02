@@ -1,3 +1,7 @@
+mod web;
+
+pub(crate) use web::{setup_info, web_setup};
+
 use super::{Cluster, Identity, Member, Registry, wire};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -24,17 +28,15 @@ const USAGE: &str = "用法: hy2 cluster init <名称> <IP:端口> | join <名�
 const ACTIVE: &str = "集群正在运行或变更中，请先停止 hy2-panel 服务";
 const INVALID_TICKET: &str = "邀请无效，请从当前控制节点获取完整的新邀请";
 
-pub fn invitation(identity: &Identity, secret: &str) -> Result<String> {
-    ensure!(identity.me.addr.is_some(), "仅候选节点可以签发邀请");
+type Ticket = (String, Member, String);
+
+pub fn invitation(cluster: &str, voter: &Member, secret: &str) -> Result<String> {
+    ensure!(voter.addr.is_some(), "仅候选节点可以签发邀请");
     // Encode only public routing information and the one-use credential.
-    Ok(hex::encode(serde_json::to_vec(&(
-        &identity.cluster,
-        &identity.me,
-        secret,
-    ))?))
+    Ok(hex::encode(serde_json::to_vec(&(cluster, voter, secret))?))
 }
 
-fn decode_ticket(text: &str) -> Result<(String, Member, String)> {
+fn decode_ticket(text: &str) -> Result<Ticket> {
     ensure!(text.len() <= MAX_TICKET, INVALID_TICKET);
     // Neither a hex nor a serde error may echo any part of the invitation.
     let (cluster, voter, secret): (String, Member, String) = hex::decode(text)
@@ -49,7 +51,7 @@ fn decode_ticket(text: &str) -> Result<(String, Member, String)> {
     Ok((cluster, voter, secret))
 }
 
-fn read_ticket() -> Result<(String, Member, String)> {
+fn read_ticket() -> Result<Ticket> {
     let stdin = io::stdin();
     ensure!(
         !stdin.is_terminal(),
@@ -95,6 +97,7 @@ fn endpoint(text: &str) -> Result<SocketAddr> {
         addr.port() != 0
             && !addr.ip().is_unspecified()
             && !addr.ip().is_multicast()
+            && !matches!(addr, SocketAddr::V6(a) if a.scope_id() != 0 || a.ip().to_ipv4_mapped().is_some())
             && !matches!(addr.ip(), std::net::IpAddr::V4(ip) if ip.is_broadcast()),
         "请使用其他候选节点可访问的具体 IP 和非零端口"
     );
@@ -111,10 +114,7 @@ async fn check_endpoint(addr: SocketAddr) -> Result<()> {
 
 fn labels(name: &str, group: &str) -> Result<()> {
     ensure!(
-        !name.trim().is_empty()
-            && name.len() <= 64
-            && group.len() <= 64
-            && !name.chars().chain(group.chars()).any(char::is_control),
+        super::valid_labels(name, group),
         "名称不能为空，名称和分组各限 64 字节且不能包含控制字符"
     );
     Ok(())
@@ -242,10 +242,15 @@ fn remove_pending(path: &Path, lock: &fs::File) -> Result<()> {
     Ok(())
 }
 
-async fn recover() -> Result<Value> {
+async fn recover(panel_port: Option<u16>) -> Result<Value> {
     let path = super::dir();
     let lock = exclusive(&path).await?;
     let mut identity = read_pending(&path)?;
+    if let Some(port) = panel_port {
+        let addr = identity.me.addr.context("待恢复的候选节点地址无效")?;
+        ensure!(!web::reserved(addr.port(), port), "候选节点端口冲突");
+        check_endpoint(addr).await?;
+    }
     // A signed recovery request does not exercise the voter's TLS listener.
     axum_server::tls_rustls::RustlsConfig::from_der(
         vec![hex::decode(&identity.me.cert)?],
@@ -276,8 +281,53 @@ async fn recover() -> Result<Value> {
     Ok(json!({"id":identity.me.id.to_string()}))
 }
 
-async fn enroll(name: &str, addr: Option<SocketAddr>, join: bool) -> Result<Value> {
+async fn cli_enroll(name: &str, addr: Option<SocketAddr>, join: bool) -> Result<Value> {
     labels(name, "")?;
+    if let Some(addr) = addr {
+        check_endpoint(addr).await?;
+    }
+    let ticket = join.then(read_ticket).transpose()?;
+    enroll(name.to_owned(), addr, ticket, false).await
+}
+
+fn join_result(
+    response: Result<Value>,
+    me: &Member,
+    voter: &Member,
+    confirmation: Option<(&Path, &fs::File)>,
+) -> Result<Registry> {
+    let response = response.map_err(|_| {
+        if me.addr.is_some() {
+            return anyhow::anyhow!(
+                "无法确认加入结果，请运行 hy2 cluster recover；仅在确认未登记后运行 hy2 cluster leave"
+            );
+        }
+        anyhow::anyhow!(
+            "加入失败，请检查控制节点连通性、集群多数派和邀请有效期；重试前请检查成员列表"
+        )
+    })?;
+    // Only the pinned inviter's pre-proposal rejection rules out registration.
+    if let Some((path, lock)) = confirmation
+        && let Some(reply) = response.as_object()
+        && let Some(rejected) = reply.get("rejected")
+    {
+        ensure!(
+            reply.len() == 1 && rejected.as_bool() == Some(true),
+            "控制节点返回的加入结果无效"
+        );
+        remove_pending(path, lock)?;
+        bail!("控制节点拒绝加入，请检查邀请及成员列表");
+    }
+    registered_seed(response, me, voter)
+}
+
+async fn enroll(
+    name: String,
+    addr: Option<SocketAddr>,
+    ticket: Option<Ticket>,
+    web: bool,
+) -> Result<Value> {
+    let candidate = ticket.is_some() && addr.is_some();
     let path = super::dir();
     if !path.try_exists()? {
         let parent = path.parent().context("集群目录路径无效")?;
@@ -286,7 +336,7 @@ async fn enroll(name: &str, addr: Option<SocketAddr>, join: bool) -> Result<Valu
             "集群目录路径无效"
         );
         fs::DirBuilder::new().mode(0o700).create(&path)?;
-        if join && addr.is_some() {
+        if candidate {
             fs::File::open(parent)?.sync_all()?;
         }
     }
@@ -295,39 +345,36 @@ async fn enroll(name: &str, addr: Option<SocketAddr>, join: bool) -> Result<Valu
         fs::read_dir(&path)?.next().is_none(),
         "集群目录已有数据，请检查集群状态后再操作"
     );
-    if let Some(addr) = addr {
-        check_endpoint(addr).await?;
-    }
-    let mut identity = wire::identity(name.to_owned(), addr)?;
-    ensure!(super::valid_member(&identity.me), "节点名称或地址无效");
-    if join {
-        let (cluster, voter, secret) = read_ticket()?;
+    let mut identity = wire::identity(name, addr)?;
+    if let Some((cluster, voter, secret)) = ticket {
         ensure!(addr != voter.addr, "候选节点不能与控制节点使用同一地址");
         identity.cluster = cluster;
         if addr.is_some() {
-            save_pending(&path, &lock, &mut identity, &voter)?;
-        }
-        let response = wire::call(
-            &identity,
-            &voter,
-            "join",
-            json!({"member":identity.me,"token":secret}),
-        )
-        .await
-        .map_err(|_| {
-            if addr.is_some() {
-                return anyhow::anyhow!(
-                    "无法确认加入结果，请运行 hy2 cluster recover；仅在确认未登记后运行 hy2 cluster leave"
+            if web {
+                let reply = wire::call(
+                    &identity,
+                    &voter,
+                    "join",
+                    json!({"token":secret,"member":identity.me,"check":true}),
+                )
+                .await?;
+                ensure!(
+                    reply == json!({"checked":true}),
+                    "控制节点未确认候选节点邀请"
                 );
             }
-            anyhow::anyhow!(
-                "加入失败，请检查控制节点连通性、集群多数派和邀请有效期；重试前请检查成员列表"
-            )
-        })?;
-        identity.seed = registered_seed(response, &identity.me, &voter)?;
+            save_pending(&path, &lock, &mut identity, &voter)?;
+        }
+        let confirmation = (web && candidate).then_some((path.as_path(), &lock));
+        let mut request = json!({"member":identity.me,"token":secret});
+        if confirmation.is_some() {
+            request["confirm"] = Value::Bool(true);
+        }
+        let response = wire::call(&identity, &voter, "join", request).await;
+        identity.seed = join_result(response, &identity.me, &voter, confirmation)?;
     }
     super::save(&identity).context("保存集群身份失败，请在控制节点检查成员列表")?;
-    if join && addr.is_some() {
+    if candidate {
         remove_pending(&path, &lock)?;
     }
     Ok(json!({"id":identity.me.id.to_string()}))
@@ -416,15 +463,15 @@ async fn request(data: Value) -> Result<Value> {
 
 pub async fn run(args: Vec<String>) -> Result<()> {
     let result = match args.as_slice() {
-        [op, name, addr] if op == "init" => enroll(name, Some(endpoint(addr)?), false).await?,
+        [op, name, addr] if op == "init" => cli_enroll(name, Some(endpoint(addr)?), false).await?,
         [op, name, rest @ ..] if op == "join" && rest.len() <= 1 => {
-            enroll(name, rest.first().map(|s| endpoint(s)).transpose()?, true).await?
+            cli_enroll(name, rest.first().map(|s| endpoint(s)).transpose()?, true).await?
         }
         [op] if op == "port" => {
             println!("{}", local_port(&super::dir())?);
             return Ok(());
         }
-        [op] if op == "recover" => recover().await?,
+        [op] if op == "recover" => recover(None).await?,
         [op] if op == "leave" => {
             let path = super::dir();
             let lock = exclusive(&path).await?;
@@ -506,7 +553,7 @@ mod tests {
     fn tickets_never_carry_private_keys_or_accept_nonvoters() {
         let me = wire::identity("主节点".into(), Some("127.0.0.1:9443".parse().unwrap())).unwrap();
         let secret = super::super::token();
-        let encoded = invitation(&me, &secret).unwrap();
+        let encoded = invitation(&me.cluster, &me.me, &secret).unwrap();
         let bytes = hex::decode(&encoded).unwrap();
         let text = std::str::from_utf8(&bytes).unwrap();
         assert!(!text.contains(&me.signing_key));
@@ -516,6 +563,7 @@ mod tests {
         assert_eq!(voter, me.me);
         assert_eq!(token, secret);
         voter.addr = None;
+        assert!(invitation(&cluster, &voter, &secret).is_err());
         let bad = hex::encode(serde_json::to_vec(&(cluster, voter, &secret)).unwrap());
         assert!(decode_ticket(&bad).is_err());
     }
@@ -636,6 +684,34 @@ mod tests {
         assert!(seed.auto);
         clear_state(path).unwrap();
         assert!(!file.exists());
+    }
+
+    #[test]
+    fn only_an_explicit_confirmation_rejection_discards_pending_keys() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path();
+        let lock = fs::File::open(path).unwrap();
+        let voter = wire::identity("v".into(), Some("127.0.0.1:9443".parse().unwrap())).unwrap();
+        let mut me = wire::identity("c".into(), Some("127.0.0.1:9444".parse().unwrap())).unwrap();
+        me.cluster = voter.cluster.clone();
+        save_pending(path, &lock, &mut me, &voter.me).unwrap();
+        let confirmation = Some((path, &lock));
+        let rejection = json!({"rejected":true});
+        assert!(join_result(Ok(rejection.clone()), &me.me, &voter.me, None).is_err());
+        let mut contradictory = json!(me.seed);
+        contradictory["rejected"] = Value::Bool(true);
+        for reply in [
+            Err(anyhow::anyhow!("timeout")),
+            Ok(json!({"checked":true})),
+            Ok(json!({"rejected":false})),
+            Ok(json!({"rejected":true,"unknown":true})),
+            Ok(contradictory),
+        ] {
+            assert!(join_result(reply, &me.me, &voter.me, confirmation).is_err());
+            assert_eq!(read_pending(path).unwrap().signing_key, me.signing_key);
+        }
+        assert!(join_result(Ok(rejection), &me.me, &voter.me, confirmation).is_err());
+        assert!(!path.join(PENDING).exists());
     }
 
     #[test]

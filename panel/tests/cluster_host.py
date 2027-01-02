@@ -59,9 +59,9 @@ class Host:
     def __init__(self, binary: str, name: str):
         self.name = name
         self.addr = _address()
-        listen = _address()
-        self.url = f"http://{listen}"
-        self._env = dict(os.environ, HY2_LISTEN=listen, HY2_TLS="0")
+        self.listen = _address()
+        self.url = f"http://{self.listen}"
+        self._env = dict(os.environ, HY2_LISTEN=self.listen, HY2_TLS="0")
         self._http = build_opener(ProxyHandler({}), HTTPCookieProcessor(CookieJar()))
         self._password = secrets.token_urlsafe(24)
         self._server = None
@@ -165,8 +165,8 @@ class Host:
         self.stop()
         self._state.cleanup()
 
-    def _request(self, path, node=None, body=None):
-        headers = {"X-HY2": "1"}
+    def _request(self, path, node=None, body=None, *, marker=True):
+        headers = {"X-HY2": "1"} if marker else {}
         if node is not None:
             headers["X-HY2-Node"] = node
         data = None
@@ -177,8 +177,13 @@ class Host:
         try:
             return self._http.open(request, timeout=4)
         except HTTPError as error:
-            # Callers inspect only the status, including failed dashboard probes.
-            error.close()
+            with error:
+                if path == "/api/cluster-setup":
+                    message = error.read(1025)
+                    if len(message) > 1024:
+                        raise AssertionError("unbounded enrollment error") from None
+                    if body and body.get("ticket") and body["ticket"].encode() in message:
+                        raise AssertionError("enrollment error disclosed an invitation") from None
             raise
 
     def web(self) -> bool:
@@ -188,10 +193,23 @@ class Host:
         except (OSError, IncompleteRead):
             return False
 
+    def web_closed(self) -> bool:
+        # An HTTP error or timeout is not evidence that the listener closed.
+        host, port = self.listen.split(":")
+        try:
+            with socket.create_connection((host, int(port)), timeout=1):
+                return False
+        except ConnectionRefusedError:
+            return True
+
     def login(self) -> None:
         with self._request("/api/login", body={"password": self._password}) as response:
             response.read()
 
     def get(self, op: str, node: str | None = None) -> dict:
         with self._request(f"/api/{op}", node=node) as response:
+            return json.load(response)
+
+    def post(self, op: str, body: dict, node: str | None = None, *, marker=True) -> dict:
+        with self._request(f"/api/{op}", node=node, body=body, marker=marker) as response:
             return json.load(response)
