@@ -112,7 +112,8 @@ class ClusterWebTest(unittest.TestCase):
         if defaults['addr']:
             ip, port = defaults['addr'].split(':')
             self.assertFalse(IPv4Address(ip).is_loopback)
-            self.assertEqual(port, '9444' if host.listen.endswith(':9443') else '9443')
+            self.assertIn(port, ('9443', '9444'))
+            self.assertNotEqual(port, host.listen.rsplit(':', 1)[1])
         self.assertIs(defaults['pending'], False)
         for body in (
             dict(create, name=' '), dict(create, addr='0.0.0.0:9443'),

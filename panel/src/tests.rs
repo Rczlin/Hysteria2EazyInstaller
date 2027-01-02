@@ -17,6 +17,7 @@ fn setup_requires_a_standalone_dashboard_and_a_private_transport() {
     let public = DashboardControl::new("0.0.0.0:8080".parse().unwrap());
     let mut request = access::Request {
         ip: "127.0.0.1".parse().unwrap(),
+        authority: "127.0.0.1:8080".parse().unwrap(),
         secure: false,
         tunneled: false,
     };

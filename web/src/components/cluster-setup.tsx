@@ -119,7 +119,7 @@ function SetupDialog({ close, complete }: SetupProps) {
         {join && !candidate ? <p>普通节点只需主动连接主控，无需开放入站端口，不参与投票。</p> : <>
           <label>本机集群通信地址<Input name="addr" required disabled={disabled} spellCheck={false} defaultValue={data.addr}
             placeholder="10.0.0.2:9443" onChange={resetConsent} /></label>
-          <p>填写其他节点可访问的本机固定 IP 和 TCP 端口，建议使用内网或 VPN。此地址用于节点通信，不是面板网址。</p>
+          <p>优先使用面板 IP，集群端口独立。请确认其他节点能访问此地址，也可改用内网或 VPN 地址。</p>
           {join && <Callout tone="warning">候选主控可接管面板，投票节点间必须双向互通。若只有两台投票节点，任一台离线都会失去多数票，无法管理集群。建议部署三台。</Callout>}
         </>}
       </>}

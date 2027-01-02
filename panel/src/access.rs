@@ -13,6 +13,7 @@ pub struct Access {
 
 pub struct Request {
     pub ip: IpAddr,
+    pub authority: Authority,
     pub secure: bool,
     pub tunneled: bool,
 }
@@ -129,6 +130,7 @@ impl Access {
         }
         Some(Request {
             ip: ip.to_canonical(),
+            authority: addr,
             secure,
             tunneled,
         })

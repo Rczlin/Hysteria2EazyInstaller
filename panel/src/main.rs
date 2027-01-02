@@ -317,7 +317,7 @@ async fn read_api(
         "cluster" => p.cluster()?.manage(json!({"action":"status"})).await?,
         "cluster-setup" => {
             p.control.allow_setup(p.cluster.is_some(), &request)?;
-            cluster::cli::setup_info()
+            cluster::cli::setup_info((!request.tunneled).then(|| request.authority.host())).await
         }
         "updates" => updates::check().await?,
         "login-audit" => p.audit.snapshot().await?,

@@ -8,14 +8,16 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     env, fs,
-    net::{Ipv4Addr, SocketAddr, UdpSocket},
+    net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket},
+    time::Duration,
+};
+use tokio::{
+    net::{TcpSocket, lookup_host},
+    time::timeout,
 };
 
-fn panel_port() -> u16 {
-    env::var("HY2_LISTEN")
-        .ok()
-        .and_then(|s| s.parse::<SocketAddr>().ok())
-        .map_or(0, |addr| addr.port())
+fn panel_listen() -> Option<SocketAddr> {
+    env::var("HY2_LISTEN").ok().and_then(|s| s.parse().ok())
 }
 
 pub(super) fn reserved(port: u16, panel: u16) -> bool {
@@ -26,22 +28,81 @@ fn pending() -> bool {
     regular_file(&cluster::dir().join(PENDING)).unwrap_or(false)
 }
 
-fn suggested_addr() -> Option<SocketAddr> {
+fn outbound_ip() -> Option<IpAddr> {
     // UDP connect selects the outbound interface without sending a datagram.
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
     socket.connect((Ipv4Addr::new(192, 0, 2, 1), 9443)).ok()?;
-    let ip = socket.local_addr().ok()?.ip();
-    if ip.is_loopback() || ip.is_unspecified() {
-        return None;
-    }
-    let port = if panel_port() == 9443 { 9444 } else { 9443 };
-    Some(SocketAddr::new(ip, port))
+    Some(socket.local_addr().ok()?.ip())
 }
 
-pub(crate) fn setup_info() -> Value {
+fn usable(ip: IpAddr) -> bool {
+    if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
+        return false;
+    }
+    match ip {
+        IpAddr::V4(v4) => !v4.is_link_local() && !v4.is_broadcast(),
+        IpAddr::V6(v6) => !v6.is_unicast_link_local() && v6.to_ipv4_mapped().is_none(),
+    }
+}
+
+fn can_bind(addr: SocketAddr) -> bool {
+    // Check the local interface and port without accepting connections.
+    let socket = if addr.is_ipv4() {
+        TcpSocket::new_v4()
+    } else {
+        TcpSocket::new_v6()
+    };
+    socket.and_then(|s| s.bind(addr)).is_ok()
+}
+
+fn available(ip: IpAddr, panel: u16, bind: impl Fn(SocketAddr) -> bool) -> Option<SocketAddr> {
+    if !usable(ip) {
+        return None;
+    }
+    [9443, 9444]
+        .into_iter()
+        .filter(|&port| !reserved(port, panel))
+        .map(|port| SocketAddr::new(ip, port))
+        .find(|addr| bind(*addr))
+}
+
+async fn suggested_addr(
+    host: Option<&str>,
+    listen: SocketAddr,
+    bind: impl Fn(SocketAddr) -> bool,
+) -> Option<SocketAddr> {
+    let check = |ip| available(ip, listen.port(), &bind);
+    // Only resolve the configured, validated direct host. Tunnel addresses
+    // terminate at a proxy and are not candidate cluster interfaces.
+    if let Some(host) = host {
+        let literal = host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(host);
+        if let Ok(ip) = literal.parse() {
+            if let Some(addr) = check(ip) {
+                return Some(addr);
+            }
+        } else if crate::access::domain(host)
+            && let Ok(Ok(mut addresses)) =
+                timeout(Duration::from_secs(1), lookup_host((host, 0))).await
+            && let Some(addr) = addresses.find_map(|addr| check(addr.ip()))
+        {
+            return Some(addr);
+        }
+    }
+    check(listen.ip()).or_else(|| outbound_ip().and_then(check))
+}
+
+pub(crate) async fn setup_info(host: Option<&str>) -> Value {
     let hostname = fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
     let name = hostname.trim();
-    let addr = suggested_addr().map(|a| a.to_string()).unwrap_or_default();
+    let addr = match panel_listen() {
+        Some(listen) => suggested_addr(host, listen, can_bind).await,
+        None => None,
+    }
+    .map(|a| a.to_string())
+    .unwrap_or_default();
     json!({
         "name": if cluster::valid_labels(name, "") { name } else { "" },
         "addr": addr,
@@ -107,7 +168,7 @@ fn prepare(data: Value, panel: u16) -> Result<Option<Enrollment>, ApiError> {
 }
 
 pub(crate) async fn web_setup(data: Value) -> Result<Value, ApiError> {
-    let port = panel_port();
+    let port = panel_listen().map_or(0, |addr| addr.port());
     let Some(request) = prepare(data, port)? else {
         return recover(Some(port))
             .await
@@ -139,6 +200,66 @@ pub(crate) async fn web_setup(data: Value) -> Result<Value, ApiError> {
 mod tests {
     use super::*;
     use crate::cluster::{cli::invitation, token, wire};
+
+    #[tokio::test]
+    async fn prefer_direct_panel_host_and_fall_back_to_listener() {
+        let listen: SocketAddr = "10.0.0.9:8443".parse().unwrap();
+        for host in ["10.42.0.7", "[fd00::7]"] {
+            let primary = format!("{host}:9443").parse().unwrap();
+            let alternate = format!("{host}:9444").parse().unwrap();
+            assert_eq!(
+                suggested_addr(Some(host), listen, |_| true).await,
+                Some(primary)
+            );
+            assert_eq!(
+                suggested_addr(Some(host), listen, |a| a != primary).await,
+                Some(alternate)
+            );
+            assert_eq!(suggested_addr(Some(host), listen, |_| false).await, None);
+        }
+        let fallback = Some("10.0.0.9:9443".parse().unwrap());
+        assert_eq!(suggested_addr(None, listen, |_| true).await, fallback);
+        assert_eq!(
+            suggested_addr(Some("203.0.113.9"), listen, |a| a.ip() == listen.ip()).await,
+            fallback
+        );
+        for host in ["localhost", "127.0.0.1", "0.0.0.0", "[::1]", "[fe80::1]"] {
+            assert_eq!(suggested_addr(Some(host), listen, |_| true).await, fallback);
+        }
+    }
+
+    #[test]
+    fn suggestions_keep_the_panel_ip_but_use_a_free_cluster_port() {
+        for host in ["10.42.0.7", "fd00::7"] {
+            let ip = host.parse().unwrap();
+            assert_eq!(
+                available(ip, 8443, |_| true),
+                Some(SocketAddr::new(ip, 9443))
+            );
+            assert_eq!(
+                available(ip, 9443, |_| true),
+                Some(SocketAddr::new(ip, 9444))
+            );
+            assert_eq!(
+                available(ip, 8443, |a| a.port() != 9443),
+                Some(SocketAddr::new(ip, 9444))
+            );
+            assert_eq!(available(ip, 9444, |_| false), None);
+        }
+        for ip in [
+            "127.0.0.1",
+            "0.0.0.0",
+            "::1",
+            "::",
+            "fe80::1",
+            "169.254.1.1",
+            "::ffff:127.0.0.1",
+            "224.0.0.1",
+            "255.255.255.255",
+        ] {
+            assert_eq!(available(ip.parse().unwrap(), 8443, |_| true), None);
+        }
+    }
 
     #[test]
     fn rejects_unusable_names_addresses_and_conflicting_ports() {
